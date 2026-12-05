@@ -1,0 +1,16 @@
+{
+  "control_dir": "",
+  "search_roots": [],
+  "index_roots": [],
+  "forbidden_roots": [],
+  "pc_model_dir": "models",
+  "pc_models": {"Qwen3-4B-Instruct-2507-Q4_K_M.gguf": "Qwen3 4B Instruct"},
+  "pc_choice_file": "pc_model.txt",
+  "pc_server_url": "http://127.0.0.1:8790",
+  "pc_task_name": "AILY PC Model",
+  "mac_gateway_url": "",
+  "ssh_host": "",
+  "ssh_user": "",
+  "enable_mobile": false,
+  "enable_computer_use": false
+}

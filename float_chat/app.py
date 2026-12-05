@@ -1,0 +1,1707 @@
+# -*- coding: utf-8 -*-
+"""PySide6 Always-on-Top Multi-AI Floating Chat Room (AILY + Codex + Claude + AGY + SSH).
+
+Features:
+- Immediate execution on @mention (no approval card) with live streaming & elapsed timer
+- Agent-to-agent meeting relay (e.g. Claude -> @codex -> @claude) visible live in the room
+- Mode toggle: read-only (plan) vs work (edit/auto)
+- Per-agent model selector & session manager (new / --last / custom session ID)
+- Local PC or configured SSH host execution + @ssh direct command
+"""
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize
+from PySide6.QtGui import QAction, QColor, QFontMetrics, QGuiApplication, QTextOption, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QSizePolicy,
+    QSystemTrayIcon,
+    QTextBrowser,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+# Support both the standalone launch script and imports from the workspace.
+WORKSPACE = str(Path(__file__).resolve().parents[1])
+if WORKSPACE not in sys.path:
+    sys.path.insert(0, WORKSPACE)
+
+from aily_config import CONFIG
+import computer_use as cu
+import engine as eng
+import mobile_server as msrv
+
+
+DARK_QSS = """
+QMainWindow, QDialog, QWidget#root {
+    background-color: #0f172a;
+    color: #e2e8f0;
+    font-family: "Malgun Gothic", "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+QFrame#headerBar, QFrame#composerBar {
+    background-color: #1e293b;
+    border-radius: 10px;
+    border: 1px solid #334155;
+}
+QScrollArea {
+    background-color: #0f172a;
+    border: none;
+}
+QWidget#chatContainer {
+    background-color: #0f172a;
+}
+QTextEdit#inputBox, QLineEdit {
+    background-color: #0f172a;
+    color: #f8fafc;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 5px 8px;
+    font-size: 13px;
+}
+QTextEdit#inputBox:focus, QLineEdit:focus {
+    border: 1px solid #38bdf8;
+}
+QPushButton {
+    background-color: #334155;
+    color: #f1f5f9;
+    border: 1px solid #475569;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-weight: 600;
+    font-size: 12px;
+}
+QPushButton:hover {
+    background-color: #475569;
+}
+QPushButton#sendBtn {
+    background-color: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+    padding: 6px 14px;
+    font-size: 13px;
+}
+QPushButton#sendBtn:hover {
+    background-color: #1d4ed8;
+}
+QPushButton#stopAllBtn, QPushButton#cancelBtn {
+    background-color: #991b1b;
+    border-color: #dc2626;
+    color: #ffffff;
+}
+QPushButton#stopAllBtn:hover, QPushButton#cancelBtn:hover {
+    background-color: #b91c1c;
+}
+QComboBox, QSpinBox {
+    background-color: #0f172a;
+    color: #e2e8f0;
+    border: 1px solid #475569;
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 12px;
+}
+QCheckBox {
+    color: #cbd5e1;
+    spacing: 4px;
+    font-size: 12px;
+}
+QLabel {
+    color: #e2e8f0;
+}
+QComboBox QAbstractItemView {
+    background-color: #1e293b;
+    color: #f1f5f9;
+    selection-background-color: #2563eb;
+    selection-color: #ffffff;
+    border: 1px solid #475569;
+}
+QMenu {
+    background-color: #1e293b;
+    color: #f1f5f9;
+    border: 1px solid #475569;
+}
+QMenu::item:selected {
+    background-color: #2563eb;
+}
+QToolTip {
+    background-color: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #475569;
+}
+QMessageBox, QMessageBox QLabel, QDialog QLabel {
+    background-color: #0f172a;
+    color: #e2e8f0;
+}
+QLabel#dimLabel {
+    color: #94a3b8;
+    font-size: 11px;
+}
+"""
+
+
+def _make_tray_icon():
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor('#2563eb'))
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(2, 2, 28, 28, 8, 8)
+    p.setPen(QColor('#ffffff'))
+    p.drawText(pm.rect(), Qt.AlignCenter, 'AI')
+    p.end()
+    return QIcon(pm)
+
+
+class AilyWorker(QThread):
+    chunk_ready = Signal(str, str)       # msg_id, text
+    finished_reply = Signal(str, dict)   # msg_id, result
+
+    def __init__(self, chat_engine, room_id, msg_id, prompt, model, include_history, workdir, space, user_requested):
+        super().__init__()
+        self.chat_engine = chat_engine
+        self.room_id = room_id
+        self.msg_id = msg_id
+        self.prompt = prompt
+        self.model = model
+        self.include_history = include_history
+        self.workdir = workdir
+        self.space = space
+        self.user_requested = user_requested
+
+    def run(self):
+        res = self.chat_engine.run_aily(
+            self.room_id,
+            self.prompt,
+            model=self.model,
+            include_history=self.include_history,
+            on_chunk=lambda txt: self.chunk_ready.emit(self.msg_id, txt),
+            msg_id=self.msg_id,
+            workdir=self.workdir,
+            space=self.space,
+            user_requested=self.user_requested,
+        )
+        self.finished_reply.emit(self.msg_id, res)
+
+
+class DirectCliWorker(QThread):
+    chunk_ready = Signal(str, str)       # msg_id, text
+    status_note = Signal(str, str)       # msg_id, note
+    finished_reply = Signal(str, dict)   # msg_id, result
+
+    def __init__(self, chat_engine, room_id, msg_id, provider, workdir, prompt,
+                 include_history, use_session, mode, model, ssh_host, remote_workdir, image_path=None):
+        super().__init__()
+        self.chat_engine = chat_engine
+        self.room_id = room_id
+        self.msg_id = msg_id
+        self.provider = provider
+        self.workdir = workdir
+        self.prompt = prompt
+        self.include_history = include_history
+        self.use_session = use_session
+        self.mode = mode
+        self.model = model
+        self.ssh_host = ssh_host
+        self.remote_workdir = remote_workdir
+        self.image_path = image_path
+
+    def run(self):
+        res = self.chat_engine.run_cli_direct(
+            self.room_id,
+            self.msg_id,
+            self.provider,
+            self.workdir,
+            self.prompt,
+            include_history=self.include_history,
+            use_session=self.use_session,
+            mode=self.mode,
+            model=self.model,
+            ssh_host=self.ssh_host,
+            remote_workdir=self.remote_workdir,
+            image_path=self.image_path,
+            on_chunk=lambda txt: self.chunk_ready.emit(self.msg_id, txt),
+            on_status=lambda note: self.status_note.emit(self.msg_id, note),
+        )
+        self.finished_reply.emit(self.msg_id, res)
+
+
+class ComputerUseWorker(QThread):
+    """Autonomous multi-step Windows Computer Use loop (max 10 steps, ESC / corner / stop button abort)."""
+    capture_needed = Signal(object, object)  # (result_dict, done_event)
+    chunk_ready = Signal(str, str)
+    status_note = Signal(str, str)
+    finished_reply = Signal(str, dict)
+
+    def __init__(self, chat_engine, room_id, msg_id, goal, workdir, driver, model, stop_event, max_steps=cu.MAX_CU_STEPS):
+        super().__init__()
+        self.chat_engine = chat_engine
+        self.room_id = room_id
+        self.msg_id = msg_id
+        self.goal = goal
+        self.workdir = workdir
+        self.driver = driver if driver in eng.CLI_PROVIDERS else 'codex'
+        self.model = model
+        self.stop_event = stop_event
+        self.max_steps = max(1, min(cu.MAX_CU_STEPS, int(max_steps)))
+
+    def _sleep_interruptible(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            reason = cu.check_emergency_stop(self.stop_event)
+            if reason:
+                return reason
+            time.sleep(0.1)
+        return None
+
+    def run(self):
+        if not CONFIG['enable_computer_use']:
+            self.finished_reply.emit(self.msg_id, {
+                'provider': 'cu', 'status': 'failed', 'output': 'Computer Use 설정 안 됨', 'elapsed': 0.0,
+            })
+            return
+        t0 = time.monotonic()
+        logs = [f'🖱️ Computer Use 시작 ({eng.PROVIDER_LABELS.get(self.driver, self.driver)}, 최대 {self.max_steps}스텝 · ESC/좌상단 모서리로 즉시 중단)']
+        self.chunk_ready.emit(self.msg_id, '\n'.join(logs))
+        history_lines = []
+        final_status = 'done'
+
+        for step in range(1, self.max_steps + 1):
+            abort_reason = cu.check_emergency_stop(self.stop_event)
+            if abort_reason:
+                logs.append(f'🛑 [중단] {abort_reason}')
+                final_status = 'failed'
+                break
+
+            active_title = cu.get_foreground_window_title()
+            sens = cu.check_sensitive_window(active_title)
+            if sens:
+                logs.append(f'🛡️ [안전 차단] 민감 창("{active_title}", 키워드: {sens})이 감지되어 자동 조작을 즉시 중단했습니다.')
+                final_status = 'failed'
+                break
+
+            self.status_note.emit(self.msg_id, f'스텝 {step}/{self.max_steps}: 화면 캡처 중...')
+            cap_res = {}
+            cap_ev = threading.Event()
+            self.capture_needed.emit(cap_res, cap_ev)
+            if not cap_ev.wait(timeout=8.0) or not cap_res.get('path'):
+                logs.append(f'❌ [스텝 {step}] 화면 캡처 실패: {cap_res.get("error", "시간 초과")}')
+                final_status = 'failed'
+                break
+
+            png_path = cap_res['path']
+            sw, sh = cu.get_screen_size()
+            self.status_note.emit(self.msg_id, f'스텝 {step}/{self.max_steps}: {eng.PROVIDER_LABELS[self.driver]} 화면 분석 중...')
+
+            step_prompt = cu.build_cu_step_prompt(
+                self.goal, step, self.max_steps, png_path, sw, sh, active_title, history_lines
+            )
+            res = self.chat_engine.run_cli_direct(
+                self.room_id,
+                f'{self.msg_id}_s{step}',
+                self.driver,
+                self.workdir,
+                step_prompt,
+                include_history=False,
+                use_session=False,
+                mode='read-only',
+                model=self.model,
+                image_path=png_path,
+            )
+            abort_reason = cu.check_emergency_stop(self.stop_event)
+            if abort_reason:
+                logs.append(f'🛑 [중단] {abort_reason}')
+                final_status = 'failed'
+                break
+
+            if res.get('status') != 'done':
+                logs.append(f'❌ [스텝 {step}] AI 판단 실패:\n{(res.get("output") or "")[:300]}')
+                final_status = 'failed'
+                break
+
+            act = cu.parse_cu_action(res.get('output') or '')
+            if not act:
+                logs.append(f'❌ [스텝 {step}] 액션 JSON 파싱 실패:\n{(res.get("output") or "")[:240]}')
+                final_status = 'failed'
+                break
+
+            thought = str(act.get('thought') or '').strip()
+            kind = act['action']
+
+            if kind in ('done', 'abort'):
+                summary = cu.execute_cu_action(act, dry_run=True)
+                logs.append(f'{"✅" if kind == "done" else "⚠️"} [스텝 {step}/{self.max_steps}] {summary}')
+                final_status = 'done' if kind == 'done' else 'failed'
+                self.chunk_ready.emit(self.msg_id, '\n'.join(logs))
+                break
+
+            # Re-check sensitive window right before physical input
+            sens2 = cu.check_sensitive_window()
+            if sens2:
+                logs.append(f'🛡️ [안전 차단] 실행 직전 민감 창({sens2}) 감지로 중단했습니다.')
+                final_status = 'failed'
+                break
+
+            self.status_note.emit(self.msg_id, f'스텝 {step}/{self.max_steps}: 액션 실행 중...')
+            try:
+                desc = cu.execute_cu_action(act, dry_run=False)
+            except Exception as exc:
+                logs.append(f'❌ [스텝 {step}] 실행 오류: {exc}')
+                final_status = 'failed'
+                break
+
+            line = f'• [스텝 {step}/{self.max_steps}] {desc}' + (f' — {thought[:80]}' if thought else '')
+            logs.append(line)
+            history_lines.append(line)
+            self.chunk_ready.emit(self.msg_id, '\n'.join(logs))
+
+            abort_reason = self._sleep_interruptible(0.7)
+            if abort_reason:
+                logs.append(f'🛑 [중단] {abort_reason}')
+                final_status = 'failed'
+                break
+        else:
+            logs.append(f'⏱️ 최대 {self.max_steps}스텝에 도달해 안전 종료했습니다.')
+
+        self.finished_reply.emit(self.msg_id, {
+            'provider': 'cu',
+            'status': final_status,
+            'output': '\n'.join(logs),
+            'elapsed': round(time.monotonic() - t0, 2),
+        })
+
+
+class SshWorker(QThread):
+    chunk_ready = Signal(str, str)
+    finished_reply = Signal(str, dict)
+
+    def __init__(self, chat_engine, msg_id, host, remote_cmd):
+        super().__init__()
+        self.chat_engine = chat_engine
+        self.msg_id = msg_id
+        self.host = host
+        self.remote_cmd = remote_cmd
+
+    def run(self):
+        res = self.chat_engine.run_ssh_command(
+            self.msg_id,
+            self.host,
+            self.remote_cmd,
+            on_chunk=lambda txt: self.chunk_ready.emit(self.msg_id, txt),
+        )
+        self.finished_reply.emit(self.msg_id, res)
+
+
+class ComposerTextEdit(QTextEdit):
+    submit_requested = Signal()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
+            self.submit_requested.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class BubbleText(QTextBrowser):
+    """Message body that wraps anywhere (long paths too) and sizes itself like a messenger bubble."""
+
+    def __init__(self, text=''):
+        super().__init__()
+        self.setFrameShape(QFrame.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.setOpenLinks(False)
+        self.document().setDocumentMargin(0)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setMinimumWidth(40)
+        self.setStyleSheet('QTextBrowser { background: transparent; color: #f8fafc; font-size: 13px; border: none; }')
+        self.setText(text)
+
+    def setText(self, text):
+        self.setPlainText(text)
+        self.updateGeometry()
+        self._fit()
+
+    def text(self):
+        return self.toPlainText()
+
+    def sizeHint(self):
+        # Short messages hug their text; long ones ask for a wide bubble and the row caps them.
+        fm = QFontMetrics(self.font())
+        w = max((fm.horizontalAdvance(ln) for ln in self.toPlainText().splitlines() or ['']), default=0) + 6
+        return QSize(min(w, 2000), self.height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self):
+        self.document().setTextWidth(self.viewport().width())
+        h = int(self.document().size().height()) + 2
+        if h != self.height():
+            self.setFixedHeight(h)
+
+
+class MessageBubble(QFrame):
+    cancel_requested = Signal(str)    # msg_id
+    remember_requested = Signal(str)  # text
+
+    def __init__(self, msg_id, sender, text, ts=None, status='done', subtitle='', parent=None):
+        super().__init__(parent)
+        self.msg_id = msg_id
+        self.sender = sender
+        self._start_t = time.monotonic()
+        self._running = status in ('running', 'streaming')
+
+        is_user = sender == 'user'
+        color = eng.PROVIDER_COLORS.get(sender, '#64748b')
+        bg = '#1d4ed8' if is_user else ('#162032' if sender == 'system' else '#1e293b')
+        border = '#3b82f6' if is_user else color
+
+        self.setStyleSheet(
+            f'QFrame {{ background-color: {bg}; border: 1px solid {border}; border-radius: 10px; }}'
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 7, 10, 7)
+        lay.setSpacing(4)
+
+        top = QHBoxLayout()
+        who = '나' if is_user else eng.PROVIDER_LABELS.get(sender, sender)
+        if subtitle:
+            who = f'{who} · {subtitle}'
+        name_lbl = QLabel(who)
+        name_lbl.setStyleSheet(f'color: {"#dbeafe" if is_user else color}; font-weight: 700; font-size: 12px; border: none;')
+        top.addWidget(name_lbl)
+        top.addStretch(1)
+
+        t_str = time.strftime('%H:%M', time.localtime(ts or time.time()))
+        self.meta_lbl = QLabel(t_str if not self._running else f'{t_str} · ⏱ 0s')
+        self.meta_lbl.setStyleSheet('color: #94a3b8; font-size: 11px; border: none;')
+        top.addWidget(self.meta_lbl)
+
+        self.remember_btn = QPushButton('💾')
+        self.remember_btn.setToolTip('확정한 사실·규칙을 직접 적어 AILY 기억에 저장')
+        self.remember_btn.setFixedWidth(28)
+        self.remember_btn.setVisible(not self._running and sender != 'system')
+        self.remember_btn.clicked.connect(lambda: self.remember_requested.emit(self.body_lbl.text()))
+        top.addWidget(self.remember_btn)
+
+        self.cancel_btn = QPushButton('■ 중지')
+        self.cancel_btn.setObjectName('cancelBtn')
+        self.cancel_btn.setVisible(self._running and sender in eng.ALL_TARGETS)
+        self.cancel_btn.clicked.connect(lambda: self.cancel_requested.emit(self.msg_id))
+        top.addWidget(self.cancel_btn)
+        lay.addLayout(top)
+
+        self.status_lbl = QLabel('')
+        self.status_lbl.setVisible(False)
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet('color: #94a3b8; font-size: 11px; font-style: italic; border: none;')
+        lay.addWidget(self.status_lbl)
+
+        self.body_lbl = BubbleText(text)
+        lay.addWidget(self.body_lbl)
+
+        self._timer = None
+        if self._running:
+            self._timer = QTimer(self)
+            self._timer.timeout.connect(self._tick)
+            self._timer.start(1000)
+
+    def _tick(self):
+        sec = int(time.monotonic() - self._start_t)
+        self.meta_lbl.setText(f'⏱ {sec}s 진행 중...')
+        if sec > 0 and sec % 30 == 0 and not self.status_lbl.isVisible():
+            self.set_status_note(f'⏳ 중간 보고 ({sec}초 경과) — 응답 생성/작업 계속 진행 중...')
+
+    def set_status_note(self, note):
+        if note:
+            self.status_lbl.setText(f'▸ {note}')
+            self.status_lbl.setVisible(True)
+
+    def set_text(self, text, meta_suffix=None, finished=False):
+        self.body_lbl.setText(text)
+        if meta_suffix is not None:
+            self.meta_lbl.setText(meta_suffix)
+        if finished:
+            self._running = False
+            if self._timer:
+                self._timer.stop()
+            self.cancel_btn.setVisible(False)
+            self.status_lbl.setVisible(False)
+            if self.sender != 'system':
+                self.remember_btn.setVisible(True)
+
+
+class RememberDialog(QDialog):
+    def __init__(self, chat_engine, room_id, default_space='hq', parent=None):
+        super().__init__(parent)
+        self.engine = chat_engine
+        self.room_id = room_id
+        self.setWindowTitle('AILY 확정 기억 저장')
+        self.resize(440, 290)
+        self.setStyleSheet(DARK_QSS)
+
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.space_cb = QComboBox()
+        self.space_cb.addItem('업무 기억', 'hq')
+        self.space_cb.addItem('개인 (분리 보관 · 개인/재무/법률)', 'personal')
+        self.space_cb.setCurrentIndex(1 if default_space == 'personal' else 0)
+        form.addRow('저장 공간', self.space_cb)
+
+        lay.addLayout(form)
+
+        self.text_edit = QTextEdit()
+        self.text_edit.setPlaceholderText('확정한 사실이나 규칙을 직접 적어 주세요. 최대 500자')
+        lay.addWidget(self.text_edit, 1)
+        self.confirm_chk = QCheckBox('이 내용이 확정된 사실 또는 규칙임을 확인했습니다.')
+        lay.addWidget(self.confirm_chk)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        save = btns.button(QDialogButtonBox.Save)
+        def update_save():
+            save.setEnabled(self.confirm_chk.isChecked() and 0 < len(self.text_edit.toPlainText().strip()) <= 500)
+        self.confirm_chk.toggled.connect(update_save)
+        self.text_edit.textChanged.connect(update_save)
+        update_save()
+        btns.accepted.connect(self._save)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def _save(self):
+        txt = self.text_edit.toPlainText().strip()
+        if not self.confirm_chk.isChecked() or not 0 < len(txt) <= 500:
+            return
+        res = self.engine.remember_to_aily(
+            txt,
+            space=self.space_cb.currentData() or 'hq',
+            source=f'float_chat:{self.room_id}',
+            confirmed=True,
+        )
+        if res.get('ok'):
+            QMessageBox.information(self, '기억 저장 완료', f"저장한 기억을 확인했습니다. 기록 번호 {res['id']}.")
+            self.accept()
+        else:
+            QMessageBox.warning(self, '기억 저장 실패', str(res.get('error') or '저장에 실패했습니다.'))
+
+
+class ModelSettingsDialog(QDialog):
+    def __init__(self, chat_engine, room_id, parent=None):
+        super().__init__(parent)
+        self.engine = chat_engine
+        self.room_id = room_id
+        self.setWindowTitle('⚙️ 에이전트별 모델 설정')
+        self.resize(390, 240)
+        self.setStyleSheet(DARK_QSS)
+
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        cur = self.engine.get_agent_models(room_id)
+        self.combos = {}
+        self.pc = {}
+
+        for p in eng.PROVIDERS:
+            cb = QComboBox()
+            if p == 'aily':
+                # The PC llama-server answers every AILY request while it is up, so the Mac size choice would do nothing.
+                self.pc = eng.aily_pc_model(timeout=3)
+                if self.pc.get('up'):
+                    for f, lbl in self.pc.get('models', []):
+                        cb.addItem(f'{lbl} · PC', f)
+                    idx = cb.findData(self.pc.get('file'))
+                    cb.setCurrentIndex(max(idx, 0))
+                else:
+                    for k, lbl in eng.AILY_MODELS.items():
+                        cb.addItem(f'{k} — {lbl} · Mac', k)
+                    idx = cb.findData(cur.get('aily', 'normal'))
+                    cb.setCurrentIndex(idx if idx >= 0 else 1)
+            else:
+                cb.setEditable(True)
+                presets = eng.AGENT_MODEL_PRESETS.get(p, [''])
+                for item in presets:
+                    cb.addItem(item if item else '(CLI 기본값)', item)
+                val = cur.get(p, '')
+                if val:
+                    idx = cb.findData(val)
+                    if idx >= 0:
+                        cb.setCurrentIndex(idx)
+                    else:
+                        cb.setEditText(val)
+            form.addRow(eng.PROVIDER_LABELS[p], cb)
+            self.combos[p] = cb
+
+        self.cu_driver_cb = QComboBox()
+        for p in eng.CLI_PROVIDERS:
+            self.cu_driver_cb.addItem(eng.PROVIDER_LABELS[p], p)
+        cur_cu = self.engine.get_setting(room_id, 'cu_driver', 'codex')
+        c_idx = self.cu_driver_cb.findData(cur_cu)
+        self.cu_driver_cb.setCurrentIndex(c_idx if c_idx >= 0 else 0)
+        form.addRow('🖱️ Computer Use 담당', self.cu_driver_cb)
+
+        self.report_driver_cb = QComboBox()
+        for p in eng.PROVIDERS:
+            self.report_driver_cb.addItem(eng.PROVIDER_LABELS[p], p)
+        cur_rep = self.engine.get_setting(room_id, 'report_driver', 'aily')
+        r_idx = self.report_driver_cb.findData(cur_rep)
+        self.report_driver_cb.setCurrentIndex(r_idx if r_idx >= 0 else 0)
+        form.addRow('📋 자동 중간보고 담당', self.report_driver_cb)
+
+        lay.addLayout(form)
+        hint = QLabel('※ Codex / Claude / AGY는 비워두면 CLI 기본 모델 사용. 원하는 모델명을 직접 입력할 수도 있습니다.')
+        hint.setWordWrap(True)
+        hint.setObjectName('dimLabel')
+        lay.addWidget(hint)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        btns.accepted.connect(self._save)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def _save(self):
+        for p, cb in self.combos.items():
+            if p == 'aily' and self.pc.get('up'):
+                f = cb.currentData()
+                if f and f != self.pc.get('file'):
+                    r = eng.aily_pc_model(f)
+                    if r.get('error'):
+                        QMessageBox.warning(self, 'AILY 모델', f"바꾸지 못했습니다: {r['error']}")
+                        return
+                    QMessageBox.information(self, 'AILY 모델', f"{r.get('switching', f)}(으)로 바꾸는 중입니다. 1~3분 동안은 AILY가 답하지 못합니다.")
+                continue
+            if p == 'aily':
+                val = cb.currentData() or 'normal'
+            else:
+                txt = cb.currentText().strip()
+                val = '' if txt in ('', '(CLI 기본값)') else txt
+            self.engine.set_agent_model(self.room_id, p, val)
+        self.engine.set_setting(self.room_id, 'cu_driver', self.cu_driver_cb.currentData() or 'codex')
+        self.engine.set_setting(self.room_id, 'report_driver', self.report_driver_cb.currentData() or 'aily')
+        self.accept()
+
+
+class MobileLinkDialog(QDialog):
+    def __init__(self, mobile_srv, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('📱 핸드폰 모바일 톡방 접속')
+        self.resize(470, 210)
+        self.setStyleSheet(DARK_QSS)
+
+        lay = QVBoxLayout(self)
+        if mobile_srv and mobile_srv._httpd is not None:
+            info = QLabel(
+                f'로컬 주소({mobile_srv.host}:{mobile_srv.port})에서 실행 중입니다.'
+            )
+            info.setWordWrap(True)
+            lay.addWidget(info)
+
+            url_box = QLineEdit(mobile_srv.url)
+            url_box.setReadOnly(True)
+            lay.addWidget(url_box)
+
+            btn_row = QHBoxLayout()
+            copy_btn = QPushButton('📋 접속 주소 복사')
+            copy_btn.clicked.connect(lambda: self._copy(mobile_srv.url))
+            btn_row.addWidget(copy_btn)
+            close_btn = QPushButton('닫기')
+            close_btn.clicked.connect(self.accept)
+            btn_row.addWidget(close_btn)
+            lay.addLayout(btn_row)
+        else:
+            err = QLabel('모바일 웹 서버 설정 또는 포트 8770 상태를 확인하세요.')
+            err.setWordWrap(True)
+            lay.addWidget(err)
+            close_btn = QPushButton('닫기')
+            close_btn.clicked.connect(self.accept)
+            lay.addWidget(close_btn)
+
+    def _copy(self, text):
+        QApplication.clipboard().setText(text)
+        QMessageBox.information(self, '복사 완료', '모바일 접속 주소를 복사했습니다. 스마트폰 브라우저에 붙여넣어 북마크해 두세요.')
+
+
+class SessionManagerDialog(QDialog):
+    def __init__(self, chat_engine, room_id, ssh_host=None, parent=None):
+        super().__init__(parent)
+        self.engine = chat_engine
+        self.room_id = room_id
+        self.ssh_host = ssh_host
+        self.setWindowTitle(f'🔗 세션 관리 ({ssh_host or "로컬 PC"})')
+        self.resize(620, 280)
+        self.setStyleSheet(DARK_QSS)
+
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.edits = {}
+
+        for p in eng.CLI_PROVIDERS:
+            key = f'{p}@{ssh_host}' if ssh_host else p
+            cur_sid = self.engine.get_session_id(room_id, key) or ''
+            row = QHBoxLayout()
+            # Editable list: pick a recent local session (time · folder · first request) or paste an ID.
+            le = QComboBox()
+            le.setEditable(True)
+            le.setInsertPolicy(QComboBox.NoInsert)
+            le.setMinimumWidth(260)
+            le.addItem('(새 세션)', '')
+            for sid, label in ([] if ssh_host else eng.recent_cli_sessions(p)):
+                le.addItem(label, sid)
+                le.setItemData(le.count() - 1, sid, Qt.ToolTipRole)
+            i = le.findData(cur_sid)
+            if i >= 0:
+                le.setCurrentIndex(i)
+            else:
+                le.setEditText(cur_sid)
+            le.lineEdit().setPlaceholderText('비우면 새 세션 / 목록에서 고르거나 세션 ID 붙여넣기')
+            btn_last = QPushButton('최근(--last)')
+            btn_last.clicked.connect(lambda _=False, e=le: e.setEditText(eng.SESSION_LAST))
+            btn_new = QPushButton('새 세션')
+            btn_new.clicked.connect(lambda _=False, e=le: e.setCurrentIndex(0))
+            row.addWidget(le, 1)
+            row.addWidget(btn_last)
+            row.addWidget(btn_new)
+            form.addRow(eng.PROVIDER_LABELS[p], row)
+            self.edits[key] = le
+
+        lay.addLayout(form)
+        hint = QLabel('※ 첫 호출 후 CLI가 반환하는 세션 ID가 자동 저장되어 이어집니다. 기존 터미널/앱 세션을 이어가려면 [최근(--last)]를 누르거나 세션 ID를 붙여넣으세요.')
+        hint.setWordWrap(True)
+        hint.setObjectName('dimLabel')
+        lay.addWidget(hint)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        btns.accepted.connect(self._save)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def _save(self):
+        for key, le in self.edits.items():
+            txt = le.currentText().strip()
+            # A picked list row shows its label; save the session ID behind it.
+            sid = le.currentData() if le.currentIndex() >= 0 and txt == le.itemText(le.currentIndex()) else txt
+            self.engine.set_session_id(self.room_id, key, (sid or '').strip())
+        self.accept()
+
+
+class FloatingChatWindow(QMainWindow):
+    def __init__(self, chat_engine=None):
+        super().__init__()
+        self.engine = chat_engine or eng.FloatChatEngine()
+        rooms = self.engine.get_rooms()
+        self.room = rooms[0]
+        self.room_id = self.room['id']
+        self.workdir = self.room['workdir']
+
+        self._bubbles = {}          # msg_id -> MessageBubble
+        self._workers = {}          # msg_id -> QThread
+        self._relay_counts = {}     # msg_id -> current relay depth
+        self._relay_return_to = {}  # ssh msg_id -> caller provider (auto-return SSH output!)
+        self._relay_stopped = False
+        self._seen_msg_ids = set()
+        self._attached_image = None
+        self._cu_stop_event = threading.Event()
+        self.mobile_server = None
+
+        self.setWindowTitle('멀티 AI 플로팅 톡방 · AILY / Codex / Claude / AGY / SSH')
+        self.resize(540, 770)
+        self.setMinimumSize(420, 520)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.setStyleSheet(DARK_QSS)
+
+        self._build_ui()
+        self._build_tray()
+        self._start_mobile_server()
+        self._refresh_provider_badges()
+        self._load_history()
+
+        # Poll SQLite every 1.5s for external session logs + mobile commands
+        self._sync_timer = QTimer(self)
+        self._sync_timer.timeout.connect(self._poll_external_messages)
+        self._sync_timer.start(1500)
+
+        # Proactive periodic interim report timer
+        self._report_timer = QTimer(self)
+        self._report_timer.timeout.connect(lambda: self._run_proactive_checkin(manual=False))
+        self._apply_auto_report_interval()
+
+        QShortcut(QKeySequence('Ctrl+K'), self, activated=self.input_box.setFocus)
+
+    def _build_ui(self):
+        root = QWidget(self)
+        root.setObjectName('root')
+        self.setCentralWidget(root)
+        main_lay = QVBoxLayout(root)
+        main_lay.setContentsMargins(8, 8, 8, 8)
+        main_lay.setSpacing(6)
+
+        # --- Header bar ---
+        header = QFrame()
+        header.setObjectName('headerBar')
+        h_outer = QVBoxLayout(header)
+        h_outer.setContentsMargins(10, 8, 10, 8)
+        h_outer.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        title = QLabel('💬 멀티 AI 플로팅 톡방')
+        self._title_lbl = title
+        title.setStyleSheet('font-size: 14px; font-weight: 700; color: #f8fafc;')
+        row1.addWidget(title)
+        row1.addStretch(1)
+
+        self.stop_all_btn = QPushButton('■ 전체 중지')
+        self.stop_all_btn.setObjectName('stopAllBtn')
+        self.stop_all_btn.setToolTip('실행 중인 모든 AI/SSH 프로세스와 회의 릴레이를 즉시 중지')
+        self.stop_all_btn.clicked.connect(self._stop_all)
+        row1.addWidget(self.stop_all_btn)
+
+        self.pin_btn = QPushButton('📌 고정')
+        self.pin_btn.setCheckable(True)
+        self.pin_btn.setChecked(True)
+        self.pin_btn.clicked.connect(self._toggle_pin)
+        row1.addWidget(self.pin_btn)
+
+        self.opacity_slider = QSlider(Qt.Horizontal)
+        self.opacity_slider.setRange(55, 100)
+        self.opacity_slider.setValue(96)
+        self.opacity_slider.setFixedWidth(56)
+        self.opacity_slider.setToolTip('창 투명도')
+        self.opacity_slider.valueChanged.connect(lambda v: self.setWindowOpacity(v / 100.0))
+        row1.addWidget(self.opacity_slider)
+
+        clear_btn = QPushButton('🧹')
+        clear_btn.setToolTip('현재 톡방 대화 비우기')
+        clear_btn.clicked.connect(self._clear_chat)
+        row1.addWidget(clear_btn)
+
+        restart_btn = QPushButton('🔄')
+        restart_btn.setToolTip('톡방 재시작 (수정된 코드 즉시 반영)')
+        restart_btn.clicked.connect(self._restart_app)
+        row1.addWidget(restart_btn)
+
+        mobile_btn = QPushButton('📱')
+        mobile_btn.setToolTip('모바일 웹 서버의 로컬 접속 주소 보기')
+        mobile_btn.setEnabled(CONFIG['enable_mobile'])
+        mobile_btn.clicked.connect(self._open_mobile_dialog)
+        row1.addWidget(mobile_btn)
+        h_outer.addLayout(row1)
+
+        # Row 2: Quick mention pills (including @ssh and @all)
+        row2 = QHBoxLayout()
+        row2.setSpacing(4)
+        self.badge_btns = {}
+        for p in eng.ALL_TARGETS:
+            btn = QPushButton(f'● @{p}')
+            btn.setEnabled((p != 'ssh' or bool(eng.list_ssh_hosts())) and (p != 'cu' or CONFIG['enable_computer_use']))
+            btn.clicked.connect(lambda checked=False, name=p: self._insert_mention(name))
+            row2.addWidget(btn)
+            self.badge_btns[p] = btn
+        all_btn = QPushButton('@all')
+        all_btn.setToolTip('Codex·Claude·Antigravity 동시 호출')
+        all_btn.clicked.connect(lambda: self._insert_mention('all'))
+        row2.addWidget(all_btn)
+        h_outer.addLayout(row2)
+
+        # Row 3: Execution target (Local vs SSH), Mode (read-only vs work), Models, Sessions
+        row3 = QHBoxLayout()
+        row3.setSpacing(5)
+
+        self.target_cb = QComboBox()
+        self.target_cb.addItem('💻 로컬 PC', '')
+        for host in eng.list_ssh_hosts():
+            self.target_cb.addItem(f'🌐 SSH: {host}', host)
+        saved_ssh = self.engine.get_setting(self.room_id, 'ssh_target', '')
+        t_idx = self.target_cb.findData(saved_ssh)
+        if t_idx >= 0:
+            self.target_cb.setCurrentIndex(t_idx)
+        self.target_cb.currentIndexChanged.connect(
+            lambda: self.engine.set_setting(self.room_id, 'ssh_target', self.target_cb.currentData() or '')
+        )
+        self.target_cb.setToolTip('CLI 실행 위치 (로컬 PC 또는 설정한 SSH 원격 PC)')
+        row3.addWidget(self.target_cb)
+
+        self.mode_cb = QComboBox()
+        for k, lbl in eng.EXEC_MODES.items():
+            self.mode_cb.addItem(lbl, k)
+        saved_mode = self.engine.get_setting(self.room_id, 'exec_mode', 'work')
+        m_idx = self.mode_cb.findData(saved_mode)
+        self.mode_cb.setCurrentIndex(m_idx if m_idx >= 0 else 1)
+        self.mode_cb.currentIndexChanged.connect(
+            lambda: self.engine.set_setting(self.room_id, 'exec_mode', self.mode_cb.currentData() or 'work')
+        )
+        self.mode_cb.setToolTip('작업 허용 모드는 agy --mode auto / codex workspace-write / claude acceptEdits로 실행됩니다.')
+        row3.addWidget(self.mode_cb)
+
+        self.space_cb = QComboBox()
+        for k, lbl in eng.AILY_SPACES.items():
+            self.space_cb.addItem(lbl, k)
+        saved_space = self.engine.get_setting(self.room_id, 'aily_space', 'auto')
+        sp_idx = self.space_cb.findData(saved_space)
+        self.space_cb.setCurrentIndex(sp_idx if sp_idx >= 0 else 0)
+        self.space_cb.currentIndexChanged.connect(
+            lambda: self.engine.set_setting(self.room_id, 'aily_space', self.space_cb.currentData() or 'auto')
+        )
+        self.space_cb.setToolTip('AILY v0.9.1 기억·색인 공간 (자동 / HQ 업무 / 개인 분리)')
+        row3.addWidget(self.space_cb)
+
+        model_btn = QPushButton('⚙️ 모델')
+        model_btn.setToolTip('AILY · Codex · Claude · AGY 각 모델 선택')
+        model_btn.clicked.connect(self._open_models_dialog)
+        row3.addWidget(model_btn)
+
+        sess_btn = QPushButton('🔗 세션')
+        sess_btn.setToolTip('세션 ID 확인 / 최근 세션(--last) 이어가기 / 새 세션 초기화')
+        sess_btn.clicked.connect(self._open_sessions_dialog)
+        row3.addWidget(sess_btn)
+        h_outer.addLayout(row3)
+
+        main_lay.addWidget(header)
+
+        # --- Chat scroll area ---
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # Smart auto-scroll: follow new text only while the user is already at the bottom
+        self._stick_bottom = True
+        _sb = self.scroll.verticalScrollBar()
+        _sb.valueChanged.connect(self._on_scroll_value)
+        _sb.rangeChanged.connect(self._on_scroll_range)
+        self.chat_container = QWidget()
+        self.chat_container.setObjectName('chatContainer')
+        self.chat_lay = QVBoxLayout(self.chat_container)
+        self.chat_lay.setContentsMargins(4, 6, 4, 6)
+        self.chat_lay.setSpacing(8)
+        self.chat_lay.addStretch(1)
+        self.scroll.setWidget(self.chat_container)
+        main_lay.addWidget(self.scroll, 1)
+        # Messenger-style jump button: shows while reading older messages, counts new ones.
+        self._unseen = 0
+        self.jump_btn = QPushButton('↓', self.scroll.viewport())
+        self.jump_btn.setObjectName('jumpBtn')
+        self.jump_btn.setToolTip('맨 아래(최신 메시지)로 이동')
+        self.jump_btn.setCursor(Qt.PointingHandCursor)
+        self.jump_btn.setStyleSheet('QPushButton#jumpBtn { background: #2563eb; color: white; border: none; border-radius: 15px; '
+                                    'padding: 6px 12px; font-weight: 700; min-width: 18px; min-height: 18px; }')
+        self.jump_btn.clicked.connect(self._jump_to_bottom)
+        self.jump_btn.adjustSize()
+        self.jump_btn.setVisible(False)
+
+        # --- Composer bar ---
+        composer = QFrame()
+        composer.setObjectName('composerBar')
+        c_lay = QVBoxLayout(composer)
+        c_lay.setContentsMargins(8, 7, 8, 7)
+        c_lay.setSpacing(6)
+
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(6)
+        self.wd_btn = QPushButton(f'📁 {Path(self.workdir).name or self.workdir}')
+        self.wd_btn.setToolTip(f'로컬 작업 폴더: {self.workdir}\n클릭하여 변경')
+        self.wd_btn.clicked.connect(self._pick_workdir)
+        opt_row.addWidget(self.wd_btn)
+
+        self.session_chk = QCheckBox('세션 유지')
+        self.session_chk.setChecked(True)
+        self.session_chk.setToolTip('각 에이전트 CLI 세션을 계속 이어갑니다.')
+        opt_row.addWidget(self.session_chk)
+
+        self.ctx_chk = QCheckBox('맥락 공유')
+        self.ctx_chk.setChecked(True)
+        self.ctx_chk.setToolTip('다른 에이전트 발언을 최근 맥락으로 전달합니다.')
+        opt_row.addWidget(self.ctx_chk)
+
+        self.relay_chk = QCheckBox('🤝 회의 릴레이')
+        self.relay_chk.setChecked(True)
+        self.relay_chk.setToolTip('에이전트가 다른 @AI를 부르면 자동으로 톡방에서 이어서 호출합니다.')
+        opt_row.addWidget(self.relay_chk)
+
+        relay_lbl = QLabel('최대')
+        self._relay_lbl = relay_lbl
+        relay_lbl.setObjectName('dimLabel')
+        opt_row.addWidget(relay_lbl)
+        self.relay_max_sp = QComboBox()
+        for n in range(1, 11):
+            self.relay_max_sp.addItem(f'{n}회', n)
+        self.relay_max_sp.setCurrentIndex(3)  # 4회
+        self.relay_max_sp.setMinimumWidth(72)
+        self.relay_max_sp.setToolTip('AI끼리 서로 자동으로 이어 부를 수 있는 최대 횟수 (무한 루프·사용량 폭주 방지)')
+        opt_row.addWidget(self.relay_max_sp)
+
+        self.auto_report_cb = QComboBox()
+        for mins, lbl in ((0, '⏰ 자동보고 꺼짐'), (15, '⏰ 15분마다'), (30, '⏰ 30분마다'), (60, '⏰ 60분마다')):
+            self.auto_report_cb.addItem(lbl, mins)
+        saved_mins = int(self.engine.get_setting(self.room_id, 'auto_report_min', '0') or '0')
+        ar_idx = self.auto_report_cb.findData(saved_mins)
+        self.auto_report_cb.setCurrentIndex(ar_idx if ar_idx >= 0 else 0)
+        self.auto_report_cb.setMinimumWidth(112)
+        self.auto_report_cb.setToolTip('사용자가 말하지 않아도 정해진 주기마다 AI가 먼저 깨어나 진행 상황을 중간 보고합니다.')
+        self.auto_report_cb.currentIndexChanged.connect(self._on_auto_report_changed)
+        opt_row.addWidget(self.auto_report_cb)
+        opt_row.addStretch(1)
+        c_lay.addLayout(opt_row)
+
+        self.attach_bar = QFrame()
+        self.attach_bar.setVisible(False)
+        a_lay = QHBoxLayout(self.attach_bar)
+        a_lay.setContentsMargins(6, 2, 6, 2)
+        self.attach_lbl = QLabel('')
+        self.attach_lbl.setStyleSheet('color: #38bdf8; font-size: 11px;')
+        a_lay.addWidget(self.attach_lbl, 1)
+        attach_clear = QPushButton('✕')
+        attach_clear.setFixedWidth(24)
+        attach_clear.clicked.connect(self._clear_attachment)
+        a_lay.addWidget(attach_clear)
+        c_lay.addWidget(self.attach_bar)
+
+        in_row = QHBoxLayout()
+        in_row.setSpacing(6)
+        self.cap_btn = QPushButton('📸')
+        self.cap_btn.setToolTip('현재 화면을 캡처해 다음 메시지에 첨부 (Codex/AGY/Claude가 화면을 보고 답변)')
+        self.cap_btn.setFixedSize(40, 64)
+        self.cap_btn.clicked.connect(self._attach_screenshot)
+        in_row.addWidget(self.cap_btn)
+
+        self.input_box = ComposerTextEdit()
+        self.input_box.setObjectName('inputBox')
+        self.input_box.setPlaceholderText('@aily / @codex / @claude / @agy / @ssh / @cu / @all (Enter 전송)')
+        self.input_box.setFixedHeight(64)
+        self.input_box.submit_requested.connect(self._on_send)
+        in_row.addWidget(self.input_box, 1)
+
+        self.send_btn = QPushButton('전송')
+        self.send_btn.setObjectName('sendBtn')
+        self.send_btn.setFixedHeight(64)
+        self.send_btn.clicked.connect(self._on_send)
+        in_row.addWidget(self.send_btn)
+        c_lay.addLayout(in_row)
+
+        main_lay.addWidget(composer)
+        self.setWindowOpacity(0.96)
+
+    def _build_tray(self):
+        self.tray = QSystemTrayIcon(_make_tray_icon(), self)
+        menu = QMenu()
+        act_show = QAction('톡방 열기 / 숨기기', self)
+        act_show.triggered.connect(self._toggle_visible)
+        act_restart = QAction('🔄 재시작 (코드 반영)', self)
+        act_restart.triggered.connect(self._restart_app)
+        act_quit = QAction('종료', self)
+        act_quit.triggered.connect(QApplication.instance().quit)
+        menu.addAction(act_show)
+        menu.addAction(act_restart)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._toggle_visible()
+
+    def _toggle_visible(self):
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def _toggle_pin(self, checked):
+        flags = self.windowFlags()
+        if checked:
+            flags |= Qt.WindowStaysOnTopHint
+        else:
+            flags &= ~Qt.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        self.show()
+
+    def _refresh_provider_badges(self, probe=True):
+        if probe or not hasattr(self, '_badge_info'):
+            self._badge_info = eng.detect_all_providers()
+            self._badge_pc = eng.aily_pc_model(timeout=2)
+        info, pc = self._badge_info, self._badge_pc
+        models = self.engine.get_agent_models(self.room_id)
+        for p, btn in self.badge_btns.items():
+            d = info.get(p, {})
+            ok = d.get('available', False)
+            color = eng.PROVIDER_COLORS.get(p, '#94a3b8') if ok else '#475569'
+            dot = '●' if ok else '○'
+            btn.setText(f'@{p}' if getattr(self, '_compact', False) else f'{dot} @{p}')
+            m_txt = f'\n선택 모델: {models.get(p) or "(기본값)"}' if p in models else ''
+            if p == 'aily':
+                if pc.get('up'):
+                    m_txt = '\n선택 모델: ' + dict(pc.get('models', [])).get(pc.get('file'), pc.get('file', '')) + ' · PC'
+            btn.setToolTip(f'{eng.PROVIDER_LABELS[p]}\n상태: {d.get("auth_note", "")}{m_txt}')
+            btn.setStyleSheet(
+                f'QPushButton {{ border: 1px solid {color}; color: {"#f8fafc" if ok else "#94a3b8"}; background-color: #0f172a; border-radius: 6px; padding: 3px 6px; font-size: 12px; }}'
+                f'QPushButton:hover {{ background-color: #1e293b; }}'
+            )
+
+    def _open_models_dialog(self):
+        dlg = ModelSettingsDialog(self.engine, self.room_id, self)
+        if dlg.exec() == QDialog.Accepted:
+            self._refresh_provider_badges()
+
+    def _open_sessions_dialog(self):
+        ssh_host = self.target_cb.currentData() or None
+        dlg = SessionManagerDialog(self.engine, self.room_id, ssh_host=ssh_host, parent=self)
+        dlg.exec()
+
+    def _insert_mention(self, name):
+        cur = self.input_box.toPlainText()
+        tag = f'@{name} '
+        if tag not in cur:
+            self.input_box.setPlainText(tag + cur)
+        self.input_box.setFocus()
+        cursor = self.input_box.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.input_box.setTextCursor(cursor)
+
+    def _pick_workdir(self):
+        chosen = QFileDialog.getExistingDirectory(self, '로컬 작업 폴더 선택', self.workdir)
+        if not chosen:
+            return
+        try:
+            wd = self.engine.update_room_workdir(self.room_id, chosen)
+            self.workdir = wd
+            self.wd_btn.setText(f'📁 {Path(wd).name or wd}')
+            self.wd_btn.setToolTip(f'로컬 작업 폴더: {wd}\n클릭하여 변경')
+        except ValueError as exc:
+            QMessageBox.warning(self, '경로 제한', str(exc))
+
+    def _clear_chat(self):
+        ans = QMessageBox.question(self, '대화 비우기', '현재 톡방의 메시지를 모두 비울까요? (세션 ID는 유지됩니다)')
+        if ans != QMessageBox.Yes:
+            return
+        self.engine.clear_room_messages(self.room_id)
+        self._clear_widgets()
+
+    def _clear_widgets(self):
+        self._bubbles.clear()
+        self._seen_msg_ids.clear()
+        while self.chat_lay.count() > 1:
+            item = self.chat_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _on_scroll_value(self, value):
+        sb = self.scroll.verticalScrollBar()
+        self._stick_bottom = value >= sb.maximum() - 40
+        self._update_jump_btn()
+
+    def _on_scroll_range(self, _min, maximum):
+        if self._stick_bottom:
+            self.scroll.verticalScrollBar().setValue(maximum)
+
+    def _scroll_bottom(self, force=False):
+        # Only jump to the bottom when forced (user's own send) or already following the bottom
+        if force:
+            self._stick_bottom = True
+        if self._stick_bottom:
+            QTimer.singleShot(30, lambda: self.scroll.verticalScrollBar().setValue(self.scroll.verticalScrollBar().maximum()))
+
+    def _bubble_max_width(self):
+        return max(160, int(self.scroll.viewport().width() * 0.86))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, 'jump_btn'):
+            return
+        self._apply_compact(self.width() < 560)
+        w = self._bubble_max_width()
+        for b in self._bubbles.values():
+            b.setMaximumWidth(w)
+        self._place_jump_btn()
+
+    def _apply_compact(self, compact):
+        # A small casual window keeps every control but drops the words, like a messenger's icon bar.
+        if getattr(self, '_compact', None) == compact:
+            return
+        self._compact = compact
+        self._title_lbl.setVisible(not compact)
+        self.opacity_slider.setVisible(not compact)
+        self._relay_lbl.setVisible(not compact)
+        for wdg, full, short in ((self.stop_all_btn, '■ 전체 중지', '■'), (self.pin_btn, '📌 고정', '📌'),
+                                 (self.session_chk, '세션 유지', '세션'), (self.ctx_chk, '맥락 공유', '맥락'),
+                                 (self.relay_chk, '🤝 회의 릴레이', '🤝')):
+            wdg.setText(short if compact else full)
+        self.auto_report_cb.setMinimumWidth(0 if compact else 112)
+        self._refresh_provider_badges(probe=False)
+
+    def _place_jump_btn(self):
+        vp = self.scroll.viewport()
+        self.jump_btn.move(vp.width() - self.jump_btn.width() - 12, vp.height() - self.jump_btn.height() - 10)
+
+    def _update_jump_btn(self):
+        if self._stick_bottom:
+            self._unseen = 0
+            self.jump_btn.setText('↓')
+        self.jump_btn.setVisible(not self._stick_bottom)
+        self._place_jump_btn()
+        self.jump_btn.raise_()
+
+    def _jump_to_bottom(self):
+        self._scroll_bottom(force=True)
+        self._unseen = 0
+        self.jump_btn.setVisible(False)
+
+    def _append_bubble_widget(self, msg, subtitle=''):
+        wrap = QWidget()
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(0, 0, 0, 0)
+        bubble = MessageBubble(
+            msg['id'], msg['sender'], msg['content'],
+            ts=msg.get('created'), status=msg.get('status', 'done'), subtitle=subtitle,
+        )
+        bubble.cancel_requested.connect(self._cancel_msg)
+        bubble.remember_requested.connect(self._open_remember_dialog)
+        bubble.setMaximumWidth(self._bubble_max_width())
+        if msg['sender'] == 'user':
+            row.addStretch(1)
+            row.addWidget(bubble)
+        else:
+            row.addWidget(bubble)
+            row.addStretch(1)
+        self.chat_lay.insertWidget(self.chat_lay.count() - 1, wrap)
+        self._bubbles[msg['id']] = bubble
+        self._seen_msg_ids.add(msg['id'])
+        if not self._stick_bottom:
+            self._unseen += 1
+            self.jump_btn.setText(f'↓ 새 메시지 {self._unseen}')
+            self.jump_btn.adjustSize()
+            self._update_jump_btn()
+        self._scroll_bottom()
+        return bubble
+
+    def _poll_external_messages(self):
+        try:
+            msgs = self.engine.list_messages(self.room_id, limit=120)
+            cmds = self.engine.pop_pending_commands(self.room_id)
+        except Exception:
+            return
+        for m in msgs:
+            if m['id'] not in self._seen_msg_ids:
+                sub = (m.get('meta') or {}).get('subtitle', '')
+                self._append_bubble_widget(m, subtitle=sub)
+        for cmd in cmds:
+            kind = cmd.get('kind')
+            payload = cmd.get('payload') or ''
+            if kind == 'send' and payload.strip():
+                self._send_text(payload.strip(), from_mobile=True)
+            elif kind == 'stop_all':
+                self._stop_all()
+            elif kind == 'checkin':
+                self._run_proactive_checkin(manual=True)
+
+    def _start_mobile_server(self):
+        if not CONFIG['enable_mobile']:
+            return
+        try:
+            self.mobile_server = msrv.MobileWebServer(self.engine, room_id=self.room_id)
+            self.mobile_server.start()
+        except Exception:
+            self.mobile_server = None
+
+    def _open_mobile_dialog(self):
+        dlg = MobileLinkDialog(self.mobile_server, self)
+        dlg.exec()
+
+    def _on_auto_report_changed(self):
+        mins = int(self.auto_report_cb.currentData() or 0)
+        self.engine.set_setting(self.room_id, 'auto_report_min', str(mins))
+        self._apply_auto_report_interval()
+
+    def _apply_auto_report_interval(self):
+        mins = int(self.auto_report_cb.currentData() or 0)
+        if mins > 0:
+            self._report_timer.start(mins * 60 * 1000)
+        else:
+            self._report_timer.stop()
+
+    def _run_proactive_checkin(self, manual=False):
+        now_s = time.strftime('%H:%M')
+        if self._workers:
+            running_names = [
+                eng.PROVIDER_LABELS.get(self._bubbles[mid].sender, 'AI')
+                for mid in self._workers if mid in self._bubbles
+            ]
+            msg = self.engine.add_message(
+                self.room_id, 'system', 'system',
+                f'⏳ [중간 보고 · {now_s}] 현재 {", ".join(running_names) or "작업"} 진행 중입니다.',
+            )
+            self._append_bubble_widget(msg)
+            return
+        driver = self.engine.get_setting(self.room_id, 'report_driver', 'aily')
+        if driver not in eng.PROVIDERS:
+            driver = 'aily'
+        tag = '요청 중간 보고' if manual else '정기 자율 중간 보고'
+        banner = self.engine.add_message(
+            self.room_id, 'system', 'system',
+            f'📋 [{tag} · {now_s}] {eng.PROVIDER_LABELS[driver]}가 먼저 깨어나 현황을 점검합니다.',
+        )
+        self._append_bubble_widget(banner)
+        prompt = (
+            f'지금 시각은 {now_s}입니다. 최근 톡방 대화를 바탕으로 ① 완료된 것 ② 아직 멈춰 있거나 확인이 필요한 것 '
+            f'③ 지금 사용자가 결정하거나 다음에 진행할 1가지를 3~5줄로 간결하게 중간 보고하세요. '
+            f'불필요한 다른 AI 멘션은 넣지 마세요.'
+        )
+        self._dispatch_target(driver, prompt, relay_depth=0)
+
+    def _load_history(self):
+        self._clear_widgets()
+        msgs = self.engine.list_messages(self.room_id)
+        if not msgs:
+            welcome = {
+                'id': 'welcome',
+                'sender': 'system',
+                'content': (
+                    '4자 멀티 AI + SSH 플로팅 톡방 (즉시 실행 · 세션 유지 · 에이전트 회의 릴레이)\n'
+                    '• @aily: 기억 기록·조회, 기록으로 초안 쓰기 / @all: Codex·Claude·Antigravity 동시 호출\n'
+                    '• @ssh <명령> (또는 @회사) : 설정한 SSH 원격 PC에서 직접 실행\n'
+                    '• 상단 [💻 로컬 PC / 🌐 SSH: 설정한 호스트] 전환 시 AI CLI도 원격 PC에서 실행\n'
+                    '• 🤝 회의 릴레이 ON: 예) "@claude @codex한테 이 코드 검토 부탁해줘" → 자동 협업 모니터링'
+                ),
+                'created': time.time(),
+                'status': 'done',
+            }
+            self._append_bubble_widget(welcome)
+        else:
+            for m in msgs:
+                self._append_bubble_widget(m)
+
+    def _restart_app(self):
+        if self._workers:
+            ans = QMessageBox.question(
+                self,
+                '톡방 재시작 확인',
+                f'현재 실행 중인 작업이 {len(self._workers)}건 있습니다. 중지하고 재시작할까요?',
+            )
+            if ans != QMessageBox.Yes:
+                return
+            self._stop_all()
+        launcher = Path(__file__).resolve().parent / 'run_float_chat.pyw'
+        py_exe = Path(sys.executable)
+        pyw = py_exe.with_name('pythonw.exe')
+        exe = str(pyw if pyw.is_file() else py_exe)
+        creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        try:
+            subprocess.Popen(
+                [exe, str(launcher)],
+                cwd=str(launcher.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+        except OSError as exc:
+            QMessageBox.warning(self, '재시작 실패', str(exc))
+            return
+        if self.mobile_server is not None:
+            self.mobile_server.stop()
+        self.tray.hide()
+        QApplication.instance().quit()
+
+    def _stop_all(self):
+        self._relay_stopped = True
+        self._cu_stop_event.set()
+        for mid in list(self._workers.keys()):
+            self.engine.cancel_active(mid)
+            b = self._bubbles.get(mid)
+            if b:
+                b.set_text(b.body_lbl.text() + '\n\n[사용자 전체 중지]', meta_suffix='중지됨', finished=True)
+
+    def _cancel_msg(self, msg_id):
+        if isinstance(self._workers.get(msg_id), ComputerUseWorker):
+            self._cu_stop_event.set()
+        self.engine.cancel_active(msg_id)
+        b = self._bubbles.get(msg_id)
+        if b:
+            b.set_text(b.body_lbl.text() + '\n\n[사용자 중지]', meta_suffix='중지됨', finished=True)
+
+    def _capture_screen_hidden(self):
+        """Temporarily make floating window transparent, capture primary screen to PNG, then restore."""
+        prev_op = self.windowOpacity()
+        try:
+            self.setWindowOpacity(0.0)
+            QApplication.processEvents()
+            time.sleep(0.12)
+            screen = QGuiApplication.primaryScreen()
+            if screen is None:
+                raise RuntimeError('주 모니터를 찾을 수 없습니다.')
+            pm = screen.grabWindow(0)
+            path = cu.make_screenshot_path()
+            if not pm.save(str(path), 'PNG'):
+                raise RuntimeError('스크린샷 PNG 저장에 실패했습니다.')
+            return str(path)
+        finally:
+            self.setWindowOpacity(prev_op)
+            QApplication.processEvents()
+
+    def _on_cu_capture_needed(self, res_dict, done_event):
+        try:
+            res_dict['path'] = self._capture_screen_hidden()
+        except Exception as exc:
+            res_dict['error'] = str(exc)
+        finally:
+            done_event.set()
+
+    def _attach_screenshot(self):
+        try:
+            path = self._capture_screen_hidden()
+            self._attached_image = path
+            self.attach_lbl.setText(f'📎 스크린샷 첨부됨: {Path(path).name}')
+            self.attach_bar.setVisible(True)
+            self.input_box.setFocus()
+        except Exception as exc:
+            QMessageBox.warning(self, '화면 캡처 실패', str(exc))
+
+    def _clear_attachment(self):
+        self._attached_image = None
+        self.attach_lbl.setText('')
+        self.attach_bar.setVisible(False)
+
+    def _on_send(self):
+        raw = self.input_box.toPlainText().strip()
+        if not raw and not self._attached_image:
+            return
+        if not raw:
+            raw = '@codex 첨부한 현재 화면을 보고 상황을 설명해줘.'
+        attached = self._attached_image
+        self._clear_attachment()
+        self.input_box.clear()
+        self._send_text(raw, attached=attached, from_mobile=False)
+
+    def _send_text(self, raw, attached=None, from_mobile=False):
+        self._relay_stopped = False
+        targets, cleaned = eng.parse_mentions(raw, default_target='codex' if attached else 'aily')
+        prefix = '📱 ' if from_mobile else ''
+        display_raw = f'{prefix}{raw}\n[📎 {Path(attached).name}]' if attached else f'{prefix}{raw}'
+        user_msg = self.engine.add_message(self.room_id, 'user', 'user', display_raw)
+        self._append_bubble_widget(user_msg)
+        self._scroll_bottom(force=True)
+
+        for target in targets:
+            self._dispatch_target(target, cleaned, relay_depth=0, image_path=attached)
+
+    def _open_remember_dialog(self, _text):
+        cur_space = self.space_cb.currentData() or 'auto'
+        default_sp = 'personal' if cur_space == 'personal' else 'hq'
+        dlg = RememberDialog(self.engine, self.room_id, default_space=default_sp, parent=self)
+        dlg.exec()
+
+    def _dispatch_target(self, target, prompt, relay_depth=0, return_to=None, image_path=None):
+        include_history = self.ctx_chk.isChecked()
+        use_session = self.session_chk.isChecked()
+        mode = self.mode_cb.currentData() or 'work'
+        space = self.space_cb.currentData() or 'auto'
+        ssh_host = self.target_cb.currentData() or None
+        models = self.engine.get_agent_models(self.room_id)
+
+        if relay_depth and target in ('ssh', 'cu') and mode != 'work':
+            self._append_bubble_widget(self.engine.add_message(
+                self.room_id, 'system', 'system',
+                f'읽기 전용이라 AI가 요청한 {eng.PROVIDER_LABELS.get(target, target)} 실행을 막았습니다: {prompt[:200]}',
+            ))
+            return
+
+        hosts = eng.list_ssh_hosts() if target == 'ssh' else []
+        if (target == 'ssh' and not hosts) or (target == 'cu' and not CONFIG['enable_computer_use']):
+            self._append_bubble_widget(self.engine.add_message(
+                self.room_id, 'system', 'system', f'{eng.PROVIDER_LABELS[target]} 설정 안 됨',
+            ))
+            return
+
+        if target == 'aily':
+            mdl = models.get('aily') or 'auto'
+            placeholder = self.engine.add_message(self.room_id, 'aily', 'assistant', '응답 대기 중...', status='streaming')
+            self._relay_counts[placeholder['id']] = relay_depth
+            self._append_bubble_widget(placeholder, subtitle=f'{mdl} · {space}')
+            worker = AilyWorker(
+                self.engine, self.room_id, placeholder['id'], prompt, mdl,
+                include_history, self.workdir, space, relay_depth == 0,
+            )
+            worker.chunk_ready.connect(self._on_chunk)
+            worker.finished_reply.connect(self._on_done)
+            worker.finished.connect(lambda mid=placeholder['id']: self._cleanup_worker(mid))
+            self._workers[placeholder['id']] = worker
+            worker.start()
+            return
+
+        if target == 'ssh':
+            host = ssh_host or hosts[0]
+            placeholder = self.engine.add_message(self.room_id, 'ssh', 'assistant', f'[{host}] 실행 중: {prompt}', status='running')
+            self._relay_counts[placeholder['id']] = relay_depth
+            if return_to:
+                self._relay_return_to[placeholder['id']] = (return_to, prompt)
+            self._append_bubble_widget(placeholder, subtitle=host)
+            worker = SshWorker(self.engine, placeholder['id'], host, prompt)
+            worker.chunk_ready.connect(self._on_chunk)
+            worker.finished_reply.connect(self._on_done)
+            worker.finished.connect(lambda mid=placeholder['id']: self._cleanup_worker(mid))
+            self._workers[placeholder['id']] = worker
+            worker.start()
+            return
+
+        if target == 'cu':
+            driver = self.engine.get_setting(self.room_id, 'cu_driver', 'codex')
+            mdl = models.get(driver) or ''
+            self._cu_stop_event = threading.Event()
+            placeholder = self.engine.add_message(
+                self.room_id, 'cu', 'assistant',
+                f'🖱️ Computer Use 준비 중 ({eng.PROVIDER_LABELS.get(driver, driver)})...', status='running',
+            )
+            self._relay_counts[placeholder['id']] = relay_depth
+            self._append_bubble_widget(placeholder, subtitle=f'{driver} · 최대 {cu.MAX_CU_STEPS}스텝')
+            worker = ComputerUseWorker(
+                self.engine, self.room_id, placeholder['id'], prompt,
+                self.workdir, driver, mdl, self._cu_stop_event, max_steps=cu.MAX_CU_STEPS,
+            )
+            worker.capture_needed.connect(self._on_cu_capture_needed)
+            worker.chunk_ready.connect(self._on_chunk)
+            worker.status_note.connect(self._on_status_note)
+            worker.finished_reply.connect(self._on_done)
+            worker.finished.connect(lambda mid=placeholder['id']: self._cleanup_worker(mid))
+            self._workers[placeholder['id']] = worker
+            worker.start()
+            return
+
+        if target in eng.CLI_PROVIDERS:
+            mdl = models.get(target) or ''
+            loc_tag = f'SSH:{ssh_host}' if ssh_host else ('작업' if mode == 'work' else '읽기')
+            sub = f'{mdl} · {loc_tag}' if mdl else loc_tag
+            placeholder = self.engine.add_message(
+                self.room_id, target, 'assistant',
+                f'{eng.PROVIDER_LABELS[target]} 실행 중...', status='running',
+            )
+            self._relay_counts[placeholder['id']] = relay_depth
+            self._append_bubble_widget(placeholder, subtitle=sub)
+            worker = DirectCliWorker(
+                self.engine, self.room_id, placeholder['id'], target,
+                self.workdir, prompt, include_history, use_session,
+                mode, mdl, ssh_host, None, image_path=image_path,
+            )
+            worker.chunk_ready.connect(self._on_chunk)
+            worker.status_note.connect(self._on_status_note)
+            worker.finished_reply.connect(self._on_done)
+            worker.finished.connect(lambda mid=placeholder['id']: self._cleanup_worker(mid))
+            self._workers[placeholder['id']] = worker
+            worker.start()
+
+    def _on_chunk(self, msg_id, text):
+        bubble = self._bubbles.get(msg_id)
+        if bubble:
+            bubble.set_text(text)
+            self._scroll_bottom()
+
+    def _on_status_note(self, msg_id, note):
+        bubble = self._bubbles.get(msg_id)
+        if bubble:
+            bubble.set_status_note(note)
+
+    def _on_done(self, msg_id, res):
+        out = res.get('output', '')
+        elapsed = res.get('elapsed', 0.0)
+        status = 'done' if res.get('status') == 'done' else 'failed'
+        sender = res.get('provider', 'system')
+        sid = res.get('session_id')
+
+        self.engine.update_message(msg_id, content=out, status=status, meta={'session_id': sid, 'elapsed': elapsed})
+        bubble = self._bubbles.get(msg_id)
+        if bubble:
+            t_str = time.strftime('%H:%M')
+            sid_tag = f' · 세션 {sid[:8]}' if sid else ''
+            be = res.get('backend')
+            be_tag = ' · v0.9.1' if be == 'v0.9.1' else (' · 직결폴백' if be == 'mac_fallback' else '')
+            bubble.set_text(out, f'{t_str} · {elapsed}s{sid_tag}{be_tag}', finished=True)
+            self._scroll_bottom()
+        if elapsed and float(elapsed) >= 15.0 and self.tray.isVisible():
+            who = eng.PROVIDER_LABELS.get(sender, sender)
+            self.tray.showMessage(f'✅ {who} 보고 도착 ({elapsed}s)', (out or '')[:120], QSystemTrayIcon.Information, 3500)
+
+        # Agent-to-agent meeting relay (including automatic SSH result return to caller!)
+        depth = self._relay_counts.pop(msg_id, 0)
+        return_info = self._relay_return_to.pop(msg_id, None)
+        max_relays = int(self.relay_max_sp.currentData() or 4)
+
+        if sender == 'ssh' and return_info and self.relay_chk.isChecked() and not self._relay_stopped and depth < max_relays:
+            caller, orig_cmd = return_info
+            note_msg = self.engine.add_message(
+                self.room_id, 'system', 'system',
+                f'↪ SSH 결과 자동 회신 ({depth + 1}/{max_relays}): SSH 원격 → {eng.PROVIDER_LABELS.get(caller, caller)}',
+            )
+            self._append_bubble_widget(note_msg)
+            reply_prompt = (
+                f'[SSH 원격 실행 결과 도착]\n'
+                f'- 실행 명령: {orig_cmd}\n'
+                f'- 종료 상태: {status}\n'
+                f'- 출력 원문:\n{out[:4000]}\n\n'
+                f'위 원격 PC 출력 결과를 바탕으로 다음 단계를 이어서 진행하세요. 추가 원격 조회가 필요하면 마지막 줄에 "@ssh <명령>"으로 호출하세요.'
+            )
+            self._dispatch_target(caller, reply_prompt, relay_depth=depth + 1)
+            return
+
+        if status == 'done' and self.relay_chk.isChecked() and not self._relay_stopped and depth < max_relays:
+            handoffs = eng.extract_agent_handoffs(sender, out)
+            for next_target, handoff_prompt in handoffs:
+                note_msg = self.engine.add_message(
+                    self.room_id, 'system', 'system',
+                    f'↪ 회의 릴레이 ({depth + 1}/{max_relays}): {eng.PROVIDER_LABELS.get(sender, sender)} → {eng.PROVIDER_LABELS.get(next_target, next_target)}',
+                )
+                self._append_bubble_widget(note_msg)
+                self._dispatch_target(
+                    next_target,
+                    handoff_prompt,
+                    relay_depth=depth + 1,
+                    return_to=sender if next_target == 'ssh' else None,
+                )
+
+    def _cleanup_worker(self, msg_id):
+        w = self._workers.pop(msg_id, None)
+        if w is not None:
+            w.deleteLater()
+
+    def closeEvent(self, event):
+        if self.tray.isVisible():
+            self.hide()
+            self.tray.showMessage('멀티 AI 플로팅 톡방', '트레이로 최소화되었습니다.', QSystemTrayIcon.Information, 1500)
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyleSheet(DARK_QSS)  # app-wide so tray menu, popups, tooltips, message boxes are readable
+    app.setQuitOnLastWindowClosed(False)
+    win = FloatingChatWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    main()

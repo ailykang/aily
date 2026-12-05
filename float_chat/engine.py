@@ -1,0 +1,1554 @@
+# -*- coding: utf-8 -*-
+"""Standalone Multi-AI Floating Chat Room Engine (AILY + Codex + Claude + AGY + SSH).
+
+Features:
+- Independent SQLite DB (float_chat.sqlite3)
+- Immediate execution on @mention with live line-by-line streaming & cancel
+- Per-room persistent CLI sessions (codex resume / --last, claude --resume / -c, agy -r / -c)
+- Per-agent model selection (AILY, Codex, Claude, AGY) persisted in SQLite
+- Mode toggle: read-only (plan) vs work (workspace-write / acceptEdits / auto)
+- SSH remote execution (@ssh / @회사 or running CLIs on the configured remote host)
+- Subscription-safe env (strips API keys so CLIs use subscription/OAuth logins) & secret redaction
+"""
+from contextlib import contextmanager
+import datetime
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from aily_config import CONFIG, FORBIDDEN_PREFIXES, LOCAL_KEYFILE
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_DB = BASE_DIR / 'float_chat.sqlite3'
+DEFAULT_WORKDIR = BASE_DIR.parent
+AILY_LOCAL_API = 'http://127.0.0.1:8765'
+MAC_API = CONFIG['mac_gateway_url'].rstrip('/')
+KEYFILE = LOCAL_KEYFILE
+
+AILY_SPACES = {
+    'auto': '공간: 자동',
+    'hq': '공간: HQ(업무)',
+    'personal': '공간: 개인',
+}
+FACT_TYPES = {
+    'confirmed_fact': '확정 사실',
+    'claim': '당사자 주장',
+    'ai_analysis': 'AI 분석',
+}
+
+PROVIDERS = ('aily', 'codex', 'claude', 'agy')
+CLI_PROVIDERS = ('codex', 'claude', 'agy')
+ALL_TARGETS = ('aily', 'codex', 'claude', 'agy', 'ssh', 'cu')
+
+PROVIDER_LABELS = {
+    'aily': 'AILY (로컬 AI)',
+    'codex': 'Codex',
+    'claude': 'Claude',
+    'agy': 'Antigravity (agy)',
+    'ssh': 'SSH 원격',
+    'cu': 'Computer Use',
+}
+PROVIDER_COLORS = {
+    'user': '#3b82f6',
+    'aily': '#10b981',
+    'codex': '#f59e0b',
+    'claude': '#a855f7',
+    'agy': '#06b6d4',
+    'ssh': '#ec4899',
+    'cu': '#f43f5e',
+    'system': '#64748b',
+}
+
+AILY_MODELS = {
+    'auto': '자동 선택 (v0.9.1)',
+    'fast': 'Qwen3 0.6B (빠름)',
+    'normal': 'Qwen3 1.7B (균형)',
+    'deep': 'Qwen3 4B (정밀)',
+}
+AGENT_MODEL_PRESETS = {
+    'aily': ['auto', 'fast', 'normal', 'deep'],
+    'codex': ['', 'gpt-5.4', 'gpt-5.3-codex', 'o3', 'o4-mini'],
+    'claude': ['', 'sonnet', 'opus', 'haiku'],
+    'agy': ['', 'gemini-4-neon', 'gemini-3.5-pro', 'gemini-3.5-flash'],
+}
+
+EXEC_MODES = {
+    'read-only': '🛡️ 읽기 전용 (plan)',
+    'work': '⚡ 작업 허용 (edit/auto)',
+}
+SESSION_LAST = '__LAST__'
+
+CLI_TIMEOUT_SECONDS = 0   # 0 = 무제한 (사용자가 [■ 중지]로 직접 중단)
+SSH_TIMEOUT_SECONDS = 0   # 0 = 무제한 (사용자가 [■ 중지]로 직접 중단)
+MAX_OUTPUT_CHARS = 32000
+MAX_CONTEXT_MESSAGES = 8
+MAX_CONTEXT_MSG_CHARS = 900
+
+API_KEY_ENVS = (
+    'OPENAI_API_KEY',
+    'ANTHROPIC_API_KEY',
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'CODEX_API_KEY',
+)
+
+MENTION_ALIASES = {
+    'aily': 'aily',
+    '에일리': 'aily',
+    '로컬': 'aily',
+    'codex': 'codex',
+    '코덱스': 'codex',
+    'claude': 'claude',
+    '클로드': 'claude',
+    'agy': 'agy',
+    'antigravity': 'agy',
+    '안티': 'agy',
+    '안티그래비티': 'agy',
+    'ssh': 'ssh',
+    '회사': 'ssh',
+    '원격': 'ssh',
+    'cu': 'cu',
+    '화면': 'cu',
+    '조작': 'cu',
+    '컴퓨터': 'cu',
+    'all': 'all',
+    '전체': 'all',
+    '모두': 'all',
+}
+
+_SECRET_PATTERNS = (
+    (re.compile(r'(?i)(bearer\s+)[A-Za-z0-9._\-]{16,}'), r'\1[REDACTED]'),
+    (re.compile(r'\bsk-[A-Za-z0-9_\-]{16,}\b'), '[REDACTED_KEY]'),
+    (re.compile(r'\bAIza[0-9A-Za-z\-_]{20,}\b'), '[REDACTED_KEY]'),
+    (re.compile(r'\bgh[pousr]_[A-Za-z0-9]{20,}\b'), '[REDACTED_TOKEN]'),
+    (re.compile(r'(?i)((?:api[_-]?key|password|passwd|secret|token)\s*[:=]\s*)["\']?[^\s"\']{8,}["\']?'), r'\1[REDACTED]'),
+)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def _smart_decode(raw_bytes):
+    """Decode bytes trying UTF-8 first, falling back to Windows Korean CP949."""
+    if not raw_bytes:
+        return ''
+    try:
+        return raw_bytes.decode('utf-8')
+    except UnicodeDecodeError:
+        try:
+            return raw_bytes.decode('cp949')
+        except UnicodeDecodeError:
+            return raw_bytes.decode('utf-8', errors='replace')
+
+
+def redact(text):
+    if not text:
+        return ''
+    out = str(text)
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def subscription_safe_env():
+    """Strip pay-per-token API keys so CLIs only use existing subscription/OAuth logins."""
+    env = os.environ.copy()
+    stripped = []
+    for k in API_KEY_ENVS:
+        if k in env:
+            env.pop(k, None)
+            stripped.append(k)
+    agy_bin = str(Path.home() / 'AppData' / 'Local' / 'agy' / 'bin')
+    if agy_bin not in env.get('PATH', ''):
+        env['PATH'] = agy_bin + os.pathsep + env.get('PATH', '')
+    return env, stripped
+
+
+def validate_workdir(raw_dir):
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        raise ValueError('작업 폴더를 지정하세요.')
+    wd = Path(os.path.abspath(os.path.expanduser(raw_dir.strip())))
+    if not wd.is_dir():
+        raise ValueError(f'존재하지 않는 폴더입니다: {wd}')
+    norm = os.path.normcase(str(wd))
+    for prefix in FORBIDDEN_PREFIXES:
+        if norm == prefix or norm.startswith(prefix + os.sep):
+            raise ValueError('실서버/금지 경로는 작업 폴더로 지정할 수 없습니다.')
+    if KEYFILE.parent == wd or KEYFILE.parent in wd.parents:
+        raise ValueError('인증 키 보관 경로는 작업 폴더로 지정할 수 없습니다.')
+    return wd
+
+
+def list_ssh_hosts():
+    host, user = CONFIG['ssh_host'], CONFIG['ssh_user']
+    if not host:
+        return []
+    return [f'{user}@{host}' if user else host]
+
+
+def parse_mentions(text, default_target='aily'):
+    raw = (text or '').strip()
+    if not raw:
+        return [], ''
+    tokens = re.findall(r'@([A-Za-z가-힣0-9_-]+)', raw)
+    targets = []
+    for tok in tokens:
+        mapped = MENTION_ALIASES.get(tok.casefold())
+        if mapped == 'all':
+            for p in PROVIDERS:
+                if p != 'aily' and p not in targets:
+                    targets.append(p)
+        elif mapped and mapped not in targets:
+            targets.append(mapped)
+    if not targets:
+        t = default_target if default_target in ALL_TARGETS else 'aily'
+        targets = [t]
+    cleaned = re.sub(r'^(?:\s*@[A-Za-z가-힣0-9_-]+)+\s*', '', raw).strip()
+    if not cleaned:
+        cleaned = raw
+    return targets, cleaned
+
+
+AILY_RISKY = re.compile(
+    r'삭제|지우|지워|제거|없애|비우|비워|초기화|리셋|덮어|배포|업로드|올려|올리|ftp|실서버|라이브|운영\s*(?:DB|서버|반영)|'
+    r'마이그레이션|가격\s*(?:바꾸|바꿔|변경|수정)|관리자에서|공개|결제|송금|환불|발송|전송|문자|메일|쏴|보내|푸시|push|deploy|delete|'
+    r'drop\s|truncate|update\s+\w+\s+set|insert\s+into|reset|upload|migrat|rm\s+-',
+    re.I,
+)
+# "배포하지 말고", "실서버 반영은 사용자가" and the like forbid the risky step instead of asking for it.
+AILY_NEGATED = re.compile(
+    r'(?:삭제|배포|업로드|(?:운영|실서버|라이브)\s*(?:반영|적용)?|전송|발송|푸시|push|deploy)\s*(?:은|는|도)?\s*'
+    r'(?:하지\s*말|하지\s*않|금지|없이|제외|사용자가|내가|직접)',
+    re.I,
+)
+# Words miss paraphrases, and relayed jobs run with the room's work-mode rights, so every AILY job carries the limits too.
+AILY_GUARD = ('\n\n[AILY 위임 안전 조건] 이 일은 로컬 AI(AILY)가 사용자 대신 맡긴 것입니다. 파일 삭제, 배포·업로드(FTP·서버 반영·git push), '
+              '운영 DB·실서버·쇼핑몰 관리자 데이터 변경, 문자·메일 등 외부 발송, 결제, 원격 접속(ssh)은 하지 말고, 필요하면 그 앞에서 멈추고 사용자 승인을 요청하세요.')
+
+
+def extract_agent_handoffs(sender, text):
+    """Detect @agent mentions inside an AI's reply for agent-to-agent meeting relay.
+
+    Ignores fenced code blocks and self-mentions. Returns ordered unique [(target, prompt)].
+    """
+    if not text or sender not in ALL_TARGETS:
+        return []
+    # Strip fenced code blocks so code examples don't trigger relays
+    stripped = re.sub(r'```[\s\S]*?```', '', text)
+    handoffs = []
+    seen = set()
+    for line in stripped.splitlines():
+        line_s = line.strip()
+        if not line_s:
+            continue
+        # Only a line that starts with @mention (optionally after a bullet) is a callout;
+        # mid-sentence mentions like "**@ssh 릴레이" once ran prose as a remote shell command.
+        m = re.match(r'(?:[-•*>]\s*)?@([A-Za-z가-힣0-9_-]+)\s+(.+)$', line_s)
+        if not m:
+            continue
+        mapped = MENTION_ALIASES.get(m.group(1).casefold())
+        # A local model must not reach a remote shell or the desktop through the relay.
+        if not mapped or mapped == 'all' or mapped == sender or mapped in seen or (sender == 'aily' and mapped in ('ssh', 'cu')):
+            continue
+        task = m.group(2).strip()
+        if re.match(r'(?:할\s*일\s*[:：]?\s*)?(?:없음|없습니다|none\b)', task, re.I):
+            continue  # "@claude 할 일: 없음" is not a job; relaying it would wake that AI for nothing
+        if re.search(r'승인\s*(?:대기|후|전|필요|받은\s*뒤|받고)|보류', task):
+            continue  # a job still waiting for the owner's approval must not be sent; the AI might just do it
+        # The local model asked for approval and still wrote the delete line (2026-12-05), so AILY never relays irreversible work.
+        if sender == 'aily' and AILY_RISKY.search(AILY_NEGATED.sub('', task)):
+            continue
+        seen.add(mapped)
+        handoffs.append((mapped, task + AILY_GUARD if sender == 'aily' else task))
+    return handoffs
+
+
+def find_cli_path(provider):
+    if provider == 'agy':
+        candidates = [
+            Path.home() / 'AppData' / 'Local' / 'agy' / 'bin' / 'agy.exe',
+            Path(os.environ.get('LOCALAPPDATA', '')) / 'agy' / 'bin' / 'agy.exe',
+        ]
+        for c in candidates:
+            if c.is_file():
+                return str(c)
+        w = shutil.which('agy.exe') or shutil.which('agy')
+        return str(w) if w and Path(w).is_file() else None
+    if provider in ('codex', 'claude'):
+        appdata = os.environ.get('APPDATA', '')
+        npm_dir = Path(appdata) / 'npm' if appdata else None
+        if npm_dir and (npm_dir / f'{provider}.cmd').is_file():
+            return str(npm_dir / f'{provider}.cmd')
+        w = shutil.which(f'{provider}.cmd') or shutil.which(provider)
+        return str(w) if w and Path(w).is_file() else None
+    if provider == 'ssh':
+        w = shutil.which('ssh.exe') or shutil.which('ssh')
+        return str(w) if w and Path(w).is_file() else None
+    return None
+
+
+def _read_aily_key():
+    if not KEYFILE.is_file():
+        return None
+    try:
+        return KEYFILE.read_text(encoding='ascii', errors='replace').strip()
+    except OSError:
+        return None
+
+
+def check_aily_local_health(timeout=1.5):
+    """Query local AILY v0.9.1 backend health at http://127.0.0.1:8765/api/v1/aily/health."""
+    key = _read_aily_key()
+    if not key:
+        return {'ok': False, 'reason': 'api.key 없음'}
+    req = urllib.request.Request(
+        f'{AILY_LOCAL_API}/api/v1/aily/health',
+        headers={'Authorization': f'Bearer {key}'},
+    )
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode('utf-8', errors='replace'))
+            if isinstance(data, dict) and data.get('ok'):
+                return data
+            return {'ok': False, 'reason': 'invalid health payload'}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {'ok': False, 'reason': str(exc)}
+
+
+def aily_pc_model(file=None, timeout=10):
+    """List the PC models AILY can run ({}) or switch to one ({'file': ...}) through the local AILY API."""
+    key = _read_aily_key()
+    if not key:
+        return {'error': 'api.key 없음'}
+    req = urllib.request.Request(
+        f'{AILY_LOCAL_API}/api/v1/aily/pc_model',
+        data=json.dumps({'file': file} if file else {}).encode('utf-8'),
+        headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
+    )
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8', errors='replace'))
+    except urllib.error.HTTPError as exc:
+        try:
+            return {'error': json.loads(exc.read().decode('utf-8', errors='replace')).get('error', f'HTTP {exc.code}')}
+        except ValueError:
+            return {'error': f'HTTP {exc.code}'}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {'error': str(exc)}
+
+
+def _first_line(text, n=60):
+    text = ' '.join(str(text or '').split())
+    return text[:n] + ('…' if len(text) > n else '')
+
+
+def recent_cli_sessions(provider, limit=15, home=None):
+    """Recent local sessions of a CLI as [(session_id, 'MM-DD HH:MM · folder · first request')], newest first."""
+    home = Path(home or Path.home())
+    out = []
+    try:
+        if provider == 'codex':
+            files = sorted((home / '.codex' / 'sessions').glob('*/*/*/rollout-*.jsonl'), key=lambda p: p.stat().st_mtime, reverse=True)
+            for f in files[:limit]:
+                sid = cwd = ask = ''
+                with open(f, encoding='utf-8', errors='replace') as fh:
+                    for i, ln in enumerate(fh):
+                        if i > 60 or (sid and ask):
+                            break
+                        try:
+                            o = json.loads(ln)
+                        except ValueError:
+                            continue
+                        p = o.get('payload') or {}
+                        if o.get('type') == 'session_meta':
+                            sid, cwd = p.get('id', ''), p.get('cwd', '')
+                        elif p.get('type') == 'message' and p.get('role') == 'user':
+                            t = ''.join(c.get('text', '') for c in p.get('content', []) if isinstance(c, dict)).strip()
+                            if t and not t.startswith(('<', '# AGENTS.md')):
+                                ask = t
+                        elif p.get('type') == 'user_message' and not ask:
+                            ask = p.get('message', '')
+                if sid:
+                    out.append((sid, f.stat().st_mtime, cwd, ask))
+        elif provider == 'claude':
+            files = sorted((home / '.claude' / 'projects').glob('*/*.jsonl'), key=lambda p: p.stat().st_mtime, reverse=True)
+            for f in files[:limit]:
+                cwd = ask = ''
+                with open(f, encoding='utf-8', errors='replace') as fh:
+                    for i, ln in enumerate(fh):
+                        if i > 80 or ask:
+                            break
+                        try:
+                            o = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if o.get('type') == 'user' and not o.get('isMeta'):
+                            cwd = cwd or o.get('cwd', '')
+                            c = (o.get('message') or {}).get('content')
+                            t = c if isinstance(c, str) else ''.join(x.get('text', '') for x in c or [] if isinstance(x, dict) and x.get('type') == 'text')
+                            if t.strip() and not t.lstrip().startswith('<'):
+                                ask = t
+                out.append((f.stem, f.stat().st_mtime, cwd, ask))
+        elif provider == 'agy':
+            db = home / '.gemini' / 'antigravity-cli' / 'conversation_summaries.db'
+            if db.is_file():
+                with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as c:
+                    rows = c.execute('SELECT conversation_id, title, preview, last_modified_time, workspace_uris FROM conversation_summaries '
+                                     'ORDER BY last_modified_time DESC LIMIT ?', (limit,)).fetchall()
+                for cid, title, preview, mtime, ws in rows:
+                    try:
+                        ts = datetime.datetime.fromisoformat(str(mtime)[:19]).replace(tzinfo=datetime.timezone.utc).timestamp()
+                    except ValueError:
+                        ts = 0
+                    try:
+                        cwd = urllib.parse.unquote((json.loads(ws or '[]') or [''])[0].replace('file:///', ''))
+                    except ValueError:
+                        cwd = ''
+                    out.append((cid, ts, cwd, title or preview))
+    except OSError:
+        pass
+    return [(sid, f"{time.strftime('%m-%d %H:%M', time.localtime(ts))} · {Path(cwd).name or '-'} · {_first_line(redact(str(ask or '').lstrip('﻿').removeprefix('/plan ').lstrip('﻿')))}")
+            for sid, ts, cwd, ask in out]
+
+
+def detect_all_providers():
+    home = Path.home()
+    out = {}
+    key_ok = KEYFILE.is_file()
+    local_health = check_aily_local_health(timeout=1.0) if key_ok else {'ok': False}
+    if local_health.get('ok'):
+        ver = local_health.get('version', '0.9.1')
+        idx_n = local_health.get('index_files', 0)
+        mem_n = local_health.get('memory_count', 0)
+        aily_note = f'AILY v{ver} 백엔드 연동됨 (색인 {idx_n} · 기억 {mem_n})'
+        aily_path = AILY_LOCAL_API
+    else:
+        aily_note = '로컬 백엔드 연결 안 됨' if key_ok else 'api.key 없음'
+        aily_path = AILY_LOCAL_API
+    out['aily'] = {
+        'installed': True,
+        'available': key_ok,
+        'v09_connected': bool(local_health.get('ok')),
+        'path': aily_path,
+        'auth_note': aily_note,
+    }
+    for name in CLI_PROVIDERS:
+        path = find_cli_path(name)
+        installed = bool(path)
+        auth_ok = installed
+        note = 'CLI 설치됨' if installed else 'CLI 미설치'
+        if installed and name == 'codex':
+            auth_ok = (home / '.codex' / 'auth.json').is_file()
+            note = '구독 로그인 확인됨' if auth_ok else 'codex 로그인 필요'
+        elif installed and name == 'claude':
+            auth_ok = (home / '.claude' / '.credentials.json').is_file()
+            note = '구독 로그인 확인됨' if auth_ok else 'claude 로그인 필요'
+            try:
+                # Console(/login managed key) login stores primaryApiKey, which overrides the subscription and bills API credits.
+                if '"primaryApiKey"' in (home / '.claude.json').read_text(encoding='utf-8', errors='ignore'):
+                    auth_ok = False
+                    note = 'API 키(종량제) 로그인 상태 — claude auth logout 후 구독 계정으로 재로그인 필요'
+            except OSError:
+                pass
+        elif installed and name == 'agy':
+            auth_ok = True
+            note = 'agy.exe 설치됨'
+        out[name] = {
+            'installed': installed,
+            'available': installed and auth_ok,
+            'path': path,
+            'auth_note': note,
+        }
+    ssh_path = find_cli_path('ssh')
+    ssh_hosts = list_ssh_hosts()
+    out['ssh'] = {
+        'installed': bool(ssh_path),
+        'available': bool(ssh_path and ssh_hosts),
+        'path': ssh_path,
+        'hosts': ssh_hosts,
+        'auth_note': f'등록 호스트: {", ".join(ssh_hosts)}' if ssh_hosts else '~/.ssh/config 호스트 없음',
+    }
+    out['cu'] = {
+        'installed': True,
+        'available': any(out[p]['available'] for p in CLI_PROVIDERS),
+        'path': 'Windows SendInput + ScreenCapture',
+        'auth_note': '화면 캡처 + 마우스/키보드 자동 조작 (ESC 즉시 중단)',
+    }
+    return out
+
+
+def build_cli_command(provider, exe_path, workdir, prompt_text=None, session_id=None, mode='read-only', model=None, image_path=None):
+    """Build CLI command with mode (read-only/work), model selection, session resume, optional image, and JSON streaming."""
+    sid = (session_id or '').strip()
+    mdl = (model or '').strip()
+    img = str(image_path).strip() if image_path else ''
+    is_work = (mode == 'work')
+
+    if provider == 'codex':
+        if sid:
+            cmd = [exe_path, 'exec', 'resume']
+            if sid == SESSION_LAST:
+                cmd.append('--last')
+            else:
+                cmd.append(sid)
+            cmd.extend(['--json', '--skip-git-repo-check'])
+            if img:
+                cmd.extend(['-i', img])
+            if mdl:
+                cmd.extend(['-m', mdl])
+            cmd.append('-')
+            return cmd
+        sb = 'workspace-write' if is_work else 'read-only'
+        cmd = [exe_path, 'exec', '--json', '--sandbox', sb, '--skip-git-repo-check', '-C', str(workdir)]
+        if img:
+            cmd.extend(['-i', img])
+        if mdl:
+            cmd.extend(['-m', mdl])
+        cmd.append('-')
+        return cmd
+
+    if provider == 'claude':
+        cmd = [exe_path, '-p', '--output-format', 'stream-json', '--verbose']
+        if is_work:
+            cmd.extend(['--permission-mode', 'acceptEdits'])
+            hosts = list_ssh_hosts()
+            if hosts:
+                cmd.extend(['--allowedTools', f'Bash(ssh {hosts[0]}:*)'])
+            else:
+                cmd.extend(['--disallowedTools', 'Bash'])
+        else:
+            cmd.extend([
+                '--permission-mode', 'plan',
+                '--tools', 'Read,Glob,Grep',
+                '--disallowedTools', 'Edit,Write,Bash',
+            ])
+        if mdl:
+            cmd.extend(['--model', mdl])
+        if sid == SESSION_LAST:
+            cmd.append('-c')
+        elif sid:
+            cmd.extend(['--resume', sid])
+        return cmd
+
+    if provider == 'agy':
+        arg_prompt = (prompt_text or '위 요청에 답변하세요.')[:6000]
+        if is_work:
+            cmd = [
+                exe_path, '-p', arg_prompt,
+                '--mode', 'accept-edits',
+                '--sandbox',
+                '--dangerously-skip-permissions',
+                '--output-format', 'stream-json',
+            ]
+        else:
+            cmd = [
+                exe_path, '-p', arg_prompt,
+                '--mode', 'plan',
+                '--sandbox',
+                '--output-format', 'stream-json',
+            ]
+        if mdl:
+            cmd.extend(['--model', mdl])
+        if sid == SESSION_LAST:
+            cmd.append('-c')
+        elif sid:
+            cmd.extend(['-r', sid])
+        return cmd
+
+    raise ValueError(f'지원하지 않는 CLI입니다: {provider}')
+
+
+def build_ssh_command(ssh_exe, host, remote_command):
+    """Build non-interactive key-based SSH command (BatchMode=yes, no password prompts)."""
+    h = (host or '').strip()
+    if not h or h not in list_ssh_hosts():
+        raise ValueError('SSH 원격 실행 설정 안 됨 또는 등록되지 않은 대상입니다.')
+    return [
+        ssh_exe,
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=10',
+        h,
+        remote_command,
+    ]
+
+
+def build_remote_cli_command(provider, session_id=None, mode='read-only', model=None, remote_workdir=None):
+    """Build remote shell command string to run codex/claude/agy on an SSH host via stdin."""
+    sid = (session_id or '').strip()
+    mdl = (model or '').strip()
+    is_work = (mode == 'work')
+    if sid and sid != SESSION_LAST and not re.fullmatch(r'[A-Za-z0-9._\-]+', sid):
+        raise ValueError('올바르지 않은 세션 ID 형식입니다.')
+    if mdl and not re.fullmatch(r'[A-Za-z0-9._\-:/]+', mdl):
+        raise ValueError('올바르지 않은 모델명 형식입니다.')
+    cd_prefix = ''
+    if remote_workdir and remote_workdir.strip():
+        safe_dir = remote_workdir.strip().replace('"', '')
+        cd_prefix = f'cd "{safe_dir}" && '
+
+    if provider == 'codex':
+        m_flag = f' -m {mdl}' if mdl else ''
+        if sid == SESSION_LAST:
+            return f'{cd_prefix}codex exec resume --last --json --skip-git-repo-check{m_flag} -'
+        if sid:
+            return f'{cd_prefix}codex exec resume {sid} --json --skip-git-repo-check{m_flag} -'
+        sb = 'workspace-write' if is_work else 'read-only'
+        return f'{cd_prefix}codex exec --json --sandbox {sb} --skip-git-repo-check{m_flag} -'
+
+    if provider == 'claude':
+        m_flag = f' --model {mdl}' if mdl else ''
+        pm = 'acceptEdits' if is_work else 'plan'
+        res = ' -c' if sid == SESSION_LAST else (f' --resume {sid}' if sid else '')
+        return f'{cd_prefix}claude -p --output-format stream-json --verbose --permission-mode {pm}{m_flag}{res}'
+
+    if provider == 'agy':
+        m_flag = f' --model {mdl}' if mdl else ''
+        am = 'accept-edits --sandbox --dangerously-skip-permissions' if is_work else 'plan --sandbox'
+        res = ' -c' if sid == SESSION_LAST else (f' -r {sid}' if sid else '')
+        return f'{cd_prefix}agy -p --mode {am} --output-format stream-json{m_flag}{res}'
+
+    raise ValueError(f'지원하지 않는 원격 CLI입니다: {provider}')
+
+
+def parse_stream_json_line(provider, raw_line):
+    """Parse one JSONL line from codex/claude/agy. Returns (session_id, text_piece, status_note)."""
+    s = (raw_line or '').strip()
+    if not s:
+        return None, '', ''
+    if not s.startswith('{'):
+        return None, s + '\n', ''
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return None, s + '\n', ''
+    if not isinstance(obj, dict):
+        return None, '', ''
+
+    sid = (
+        obj.get('session_id')
+        or obj.get('thread_id')
+        or obj.get('conversation_id')
+        or obj.get('conversationId')
+    )
+    if not sid and isinstance(obj.get('session'), dict):
+        sid = obj['session'].get('id')
+
+    etype = str(obj.get('type') or '')
+
+    if provider == 'codex':
+        item = obj.get('item') if isinstance(obj.get('item'), dict) else None
+        if item:
+            itype = item.get('type')
+            if itype == 'agent_message' and item.get('text'):
+                return sid, str(item['text']), ''
+            if itype == 'reasoning' and item.get('text'):
+                return sid, '', f'추론 중: {str(item["text"])[:80]}'
+            if itype == 'command_execution':
+                cmd = str(item.get('command') or '')[:80]
+                return sid, '', f'명령 확인 중: {cmd}'
+        if etype == 'turn.failed' and isinstance(obj.get('error'), dict):
+            return sid, f'[오류] {obj["error"].get("message", "")}\n', ''
+        return sid, '', ''
+
+    if provider == 'claude':
+        if etype == 'assistant' and isinstance(obj.get('message'), dict):
+            parts = []
+            tool_notes = []
+            for blk in obj['message'].get('content', []) or []:
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get('type') == 'text' and blk.get('text'):
+                    parts.append(str(blk['text']))
+                elif blk.get('type') == 'tool_use':
+                    tname = blk.get('name', 'tool')
+                    tool_notes.append(f'도구 실행: {tname}')
+            if parts:
+                return sid, ''.join(parts), ''
+            if tool_notes:
+                return sid, '', ' / '.join(tool_notes)
+        if etype == 'result' and obj.get('result'):
+            return sid, str(obj['result']), 'RESULT_FINAL'
+        return sid, '', ''
+
+    if provider == 'agy':
+        # Official agy --output-format stream-json schema:
+        #   {"event":"step_update","step_update":{"conversation_id":...,"step_type":"agent_response","text_delta":"..."}}
+        #   {"event":"result","result":{"conversation_id":...,"status":"SUCCESS","response":"..."}}
+        ev = str(obj.get('event') or '')
+        if ev == 'step_update' and isinstance(obj.get('step_update'), dict):
+            su = obj['step_update']
+            su_sid = su.get('conversation_id') or sid
+            stype = str(su.get('step_type') or '')
+            if isinstance(su.get('text_delta'), str) and su['text_delta']:
+                return su_sid, su['text_delta'], ''
+            if stype and stype not in ('user_input', 'agent_response'):
+                return su_sid, '', f'{stype} 처리 중...'
+            return su_sid, '', ''
+        if ev == 'result' and isinstance(obj.get('result'), dict):
+            res_obj = obj['result']
+            res_sid = res_obj.get('conversation_id') or sid
+            if isinstance(res_obj.get('response'), str) and res_obj['response']:
+                return res_sid, res_obj['response'], 'RESULT_FINAL'
+            return res_sid, '', ''
+        if isinstance(obj.get('delta'), str):
+            return sid, obj['delta'], ''
+        if isinstance(obj.get('text'), str):
+            return sid, obj['text'], ''
+        if isinstance(obj.get('result'), str):
+            return sid, obj['result'], 'RESULT_FINAL'
+        if isinstance(obj.get('content'), str):
+            return sid, obj['content'], ''
+        if isinstance(obj.get('message'), dict):
+            msg = obj['message']
+            if isinstance(msg.get('text'), str):
+                return sid, msg['text'], ''
+            if isinstance(msg.get('content'), str):
+                return sid, msg['content'], ''
+        return sid, '', ''
+
+    return sid, '', ''
+
+
+class FloatChatEngine:
+    """SQLite-backed multi-AI chat room with persistent sessions, per-agent models, direct streaming, and SSH."""
+
+    def __init__(self, db_path=None, cli_runner=None, aily_runner=None, ssh_runner=None):
+        self.db_path = Path(db_path) if db_path else DEFAULT_DB
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._cli_runner = cli_runner
+        self._aily_runner = aily_runner
+        self._ssh_runner = ssh_runner
+        self._lock = threading.RLock()
+        self._active_procs = {}       # msg_id -> subprocess.Popen
+        self._active_aily_jobs = {}   # msg_id -> {'job_id': str, 'backend': 'local'|'mac'}
+        self._session_locks = {}      # session_key -> threading.Lock (one writer per CLI session)
+        self.init_db()
+
+    @contextmanager
+    def _db(self):
+        conn = sqlite3.connect(str(self.db_path), timeout=15)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def init_db(self):
+        with self._db() as c:
+            c.executescript('''
+            CREATE TABLE IF NOT EXISTS rooms(
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                workdir TEXT NOT NULL,
+                created REAL NOT NULL,
+                updated REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messages(
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'done',
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                created REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_fc_msg_room ON messages(room_id, created);
+            CREATE TABLE IF NOT EXISTS room_sessions(
+                room_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                updated REAL NOT NULL,
+                PRIMARY KEY (room_id, provider)
+            );
+            CREATE TABLE IF NOT EXISTS room_settings(
+                room_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (room_id, key)
+            );
+            CREATE TABLE IF NOT EXISTS mobile_commands(
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created REAL NOT NULL
+            );
+            ''')
+            row = c.execute('SELECT id FROM rooms LIMIT 1').fetchone()
+            if not row:
+                now = time.time()
+                wd = str(DEFAULT_WORKDIR if DEFAULT_WORKDIR.is_dir() else Path.home())
+                c.execute(
+                    'INSERT INTO rooms(id, name, workdir, created, updated) VALUES(?,?,?,?,?)',
+                    ('main', '멀티 AI 플로팅 톡방', wd, now, now),
+                )
+
+    def get_rooms(self):
+        with self._db() as c:
+            return [dict(r) for r in c.execute('SELECT * FROM rooms ORDER BY updated DESC').fetchall()]
+
+    def update_room_workdir(self, room_id, raw_workdir):
+        wd = validate_workdir(raw_workdir)
+        now = time.time()
+        with self._db() as c:
+            c.execute('UPDATE rooms SET workdir=?, updated=? WHERE id=?', (str(wd), now, room_id))
+        return str(wd)
+
+    # --- Settings (models, mode, ssh target) ---
+    def get_setting(self, room_id, key, default=''):
+        with self._db() as c:
+            row = c.execute('SELECT value FROM room_settings WHERE room_id=? AND key=?', (room_id, key)).fetchone()
+            return row['value'] if row else default
+
+    def set_setting(self, room_id, key, value):
+        with self._db() as c:
+            c.execute(
+                '''INSERT INTO room_settings(room_id, key, value) VALUES(?,?,?)
+                   ON CONFLICT(room_id, key) DO UPDATE SET value=excluded.value''',
+                (room_id, key, str(value or '')),
+            )
+
+    def get_agent_models(self, room_id):
+        return {
+            'aily': self.get_setting(room_id, 'model:aily', 'normal'),
+            'codex': self.get_setting(room_id, 'model:codex', ''),
+            'claude': self.get_setting(room_id, 'model:claude', ''),
+            'agy': self.get_setting(room_id, 'model:agy', ''),
+        }
+
+    def set_agent_model(self, room_id, provider, model):
+        self.set_setting(room_id, f'model:{provider}', (model or '').strip())
+
+    # --- Session management ---
+    def get_session_id(self, room_id, provider):
+        with self._db() as c:
+            row = c.execute(
+                'SELECT session_id FROM room_sessions WHERE room_id=? AND provider=?',
+                (room_id, provider),
+            ).fetchone()
+            return row['session_id'] if row else None
+
+    def get_all_sessions(self, room_id):
+        with self._db() as c:
+            rows = c.execute(
+                'SELECT provider, session_id, updated FROM room_sessions WHERE room_id=?',
+                (room_id,),
+            ).fetchall()
+            return {r['provider']: r['session_id'] for r in rows}
+
+    def set_session_id(self, room_id, provider, session_id):
+        sid = (session_id or '').strip()
+        with self._db() as c:
+            if not sid:
+                c.execute('DELETE FROM room_sessions WHERE room_id=? AND provider=?', (room_id, provider))
+            else:
+                c.execute(
+                    '''INSERT INTO room_sessions(room_id, provider, session_id, updated)
+                       VALUES(?,?,?,?)
+                       ON CONFLICT(room_id, provider) DO UPDATE SET session_id=excluded.session_id, updated=excluded.updated''',
+                    (room_id, provider, sid, time.time()),
+                )
+
+    def clear_sessions(self, room_id, provider=None):
+        with self._db() as c:
+            if provider:
+                c.execute('DELETE FROM room_sessions WHERE room_id=? AND provider=?', (room_id, provider))
+            else:
+                c.execute('DELETE FROM room_sessions WHERE room_id=?', (room_id,))
+
+    # --- Messages ---
+    def add_message(self, room_id, sender, role, content, status='done', meta=None):
+        mid = secrets.token_hex(8)
+        now = time.time()
+        safe_text = redact(content)
+        meta_s = json.dumps(meta or {}, ensure_ascii=False)
+        with self._db() as c:
+            c.execute(
+                'INSERT INTO messages(id, room_id, sender, role, content, status, meta_json, created) VALUES(?,?,?,?,?,?,?,?)',
+                (mid, room_id, sender, role, safe_text, status, meta_s, now),
+            )
+            c.execute('UPDATE rooms SET updated=? WHERE id=?', (now, room_id))
+        return {
+            'id': mid,
+            'room_id': room_id,
+            'sender': sender,
+            'role': role,
+            'content': safe_text,
+            'status': status,
+            'meta': meta or {},
+            'created': now,
+        }
+
+    def update_message(self, msg_id, content=None, status=None, meta=None):
+        with self._db() as c:
+            row = c.execute('SELECT * FROM messages WHERE id=?', (msg_id,)).fetchone()
+            if not row:
+                return None
+            new_content = redact(content) if content is not None else row['content']
+            new_status = status if status is not None else row['status']
+            new_meta = json.dumps(meta, ensure_ascii=False) if meta is not None else row['meta_json']
+            c.execute(
+                'UPDATE messages SET content=?, status=?, meta_json=? WHERE id=?',
+                (new_content, new_status, new_meta, msg_id),
+            )
+        return {'id': msg_id, 'content': new_content, 'status': new_status}
+
+    def list_messages(self, room_id, limit=120, *, sender=None):
+        query = 'SELECT * FROM messages WHERE room_id=?'
+        args = (room_id,)
+        if sender is not None:
+            query += " AND sender=? AND role='user' AND status='done'"
+            args += (sender,)
+        with self._db() as c:
+            rows = c.execute(
+                query + ' ORDER BY created DESC, rowid DESC LIMIT ?',
+                (*args, limit),
+            ).fetchall()
+        out = []
+        for r in reversed(rows):
+            d = dict(r)
+            try:
+                d['meta'] = json.loads(d.pop('meta_json') or '{}')
+            except ValueError:
+                d['meta'] = {}
+            out.append(d)
+        return out
+
+    def clear_room_messages(self, room_id):
+        with self._db() as c:
+            c.execute('DELETE FROM messages WHERE room_id=?', (room_id,))
+
+    # --- Mobile / external command queue ---
+    def enqueue_command(self, room_id, kind, payload=''):
+        cid = secrets.token_hex(8)
+        with self._db() as c:
+            c.execute(
+                'INSERT INTO mobile_commands(id, room_id, kind, payload, status, created) VALUES(?,?,?,?,?,?)',
+                (cid, room_id, str(kind), redact(payload), 'pending', time.time()),
+            )
+        return cid
+
+    def pop_pending_commands(self, room_id):
+        with self._db() as c:
+            rows = c.execute(
+                "SELECT id, kind, payload FROM mobile_commands WHERE room_id=? AND status='pending' ORDER BY created ASC",
+                (room_id,),
+            ).fetchall()
+            if rows:
+                ids = [(r['id'],) for r in rows]
+                c.executemany("UPDATE mobile_commands SET status='done' WHERE id=?", ids)
+        return [dict(r) for r in rows]
+
+    def build_context_text(self, room_id, target_provider, user_prompt, include_history=True, has_session=False, mode='read-only'):
+        if has_session:
+            parts = []
+            if include_history:
+                msgs = self.list_messages(room_id, limit=20)
+                recent = [
+                    m for m in msgs
+                    if m['status'] == 'done' and m['sender'] not in (target_provider, 'system')
+                ][-4:]
+                if recent:
+                    parts.append('[톡방 내 다른 참여자 최근 발언]')
+                    for m in recent:
+                        who = '사용자' if m['sender'] == 'user' else PROVIDER_LABELS.get(m['sender'], m['sender'])
+                        parts.append(f'[{who}]: {(m["content"] or "")[:500]}')
+                    parts.append('')
+            parts.append(redact(user_prompt))
+            return '\n'.join(parts)
+
+        mode_note = (
+            '작업 허용 모드(edit/auto)입니다. 요청된 작업 범위 내에서 파일을 읽고 수정/실행할 수 있으나 실서버 변경 및 비밀값 출력은 금지합니다.'
+            if mode == 'work'
+            else '읽기 전용 모드(plan)입니다. 파일 수정이나 셸 명령 실행 없이 파일 읽기·분석만으로 간결하게 한국어로 답변하세요.'
+        )
+        relay_note = (
+            '이 톡방에는 @aily(로컬AI), @codex, @claude, @agy(Antigravity), @ssh(원격 PC)가 함께 있습니다. '
+            '다른 에이전트에게 확인·검토·협업을 넘겨야 하면 답변 마지막 줄에 "@대상AI 요청내용" 형식으로 직접 부르세요(자동 전달됨). '
+            '협업이 끝났거나 추가 호출이 불필요하면 @멘션 없이 결론만 적으세요.'
+        )
+        lines = [
+            f'[멀티 AI 플로팅 톡방 · {datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}]',
+            f'- 호출 대상: {PROVIDER_LABELS.get(target_provider, target_provider)}',
+            f'- 안내: {mode_note} 확인되지 않은 내용은 [미확인] 표기.',
+            f'- 협업 규칙: {relay_note}',
+        ]
+        if include_history:
+            msgs = self.list_messages(room_id, limit=40)
+            recent = [m for m in msgs if m['status'] == 'done' and m['sender'] in ('user', *ALL_TARGETS)][-MAX_CONTEXT_MESSAGES:]
+            if recent:
+                lines.append('')
+                lines.append('## 최근 톡방 대화 맥락')
+                for m in recent:
+                    who = '사용자' if m['sender'] == 'user' else PROVIDER_LABELS.get(m['sender'], m['sender'])
+                    body = (m['content'] or '').strip()
+                    if len(body) > MAX_CONTEXT_MSG_CHARS:
+                        body = body[:MAX_CONTEXT_MSG_CHARS] + '...(생략)'
+                    lines.append(f'[{who}]: {body}')
+        lines.append('')
+        lines.append('## 현재 요청')
+        lines.append(redact(user_prompt))
+        return '\n'.join(lines)
+
+    def cancel_active(self, msg_id):
+        cancelled = False
+        with self._lock:
+            proc = self._active_procs.get(msg_id)
+            aily_job = self._active_aily_jobs.get(msg_id)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            except OSError:
+                pass
+            cancelled = True
+        if aily_job and aily_job.get('job_id'):
+            self.cancel_aily_job(aily_job['job_id'], backend=aily_job.get('backend', 'local'))
+            cancelled = True
+        return cancelled
+
+    def cancel_aily_job(self, job_id, backend='local'):
+        key = _read_aily_key()
+        if not key or not job_id:
+            return False
+        if backend != 'local' and not MAC_API:
+            return False
+        url = f'{AILY_LOCAL_API}/api/v1/aily/cancel' if backend == 'local' else f'{MAC_API}/aily/cancel'
+        body = {'job_id': job_id} if backend == 'local' else {'job': job_id}
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body, ensure_ascii=False).encode('utf-8'),
+            headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
+        )
+        try:
+            with _OPENER.open(req, timeout=5) as resp:
+                return resp.status == 200
+        except (urllib.error.URLError, OSError):
+            return False
+
+    def remember_to_aily(self, content, *, space='hq', source='float_chat:main', confirmed=False):
+        if confirmed is not True or not 0 < len(content.strip()) <= 500:
+            return {'ok': False, 'error': '확정한 사실·규칙을 500자 이내로 직접 입력해 주세요.'}
+        key = _read_aily_key()
+        if not key:
+            return {'ok': False, 'error': 'api.key를 찾을 수 없습니다.'}
+        payload = {
+            'content': redact(content),
+            'space': space if space in ('hq', 'personal') else 'hq',
+            'fact_type': 'confirmed_fact',
+            'user_confirmed': True,
+            'source': str(source or 'float_chat'),
+        }
+        req = urllib.request.Request(
+            f'{AILY_LOCAL_API}/api/v1/aily/remember',
+            data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
+        )
+        try:
+            with _OPENER.open(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode('utf-8', errors='replace'))
+                if not isinstance(data, dict) or not data.get('ok') or not data.get('verified') or not data.get('id'):
+                    return {'ok': False, 'error': '저장 결과를 다시 읽어 확인하지 못했습니다.'}
+                return data
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = exc.read().decode('utf-8', errors='replace')
+            except Exception:
+                err_body = str(exc)
+            return {'ok': False, 'error': f'HTTP {exc.code}: {err_body[:200]}'}
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            return {'ok': False, 'error': f'AILY 백엔드(8765) 연결 실패: {exc}'}
+
+    # --- Direct external CLI execution (local or over SSH) ---
+    def run_cli_direct(self, room_id, msg_id, provider, *args, **kwargs):
+        """Serialize calls per CLI session (avoids codex 'already has an active writer'),
+        auto-recover from session conflicts with a fresh session, and humanize quota errors."""
+        ssh_host = kwargs.get('ssh_host')
+        session_key = f'{provider}@{ssh_host}' if ssh_host else provider
+        with self._lock:
+            lk = self._session_locks.setdefault(session_key, threading.Lock())
+        on_status = kwargs.get('on_status')
+        if not lk.acquire(blocking=False):
+            if on_status:
+                on_status(f'같은 {PROVIDER_LABELS.get(provider, provider)} 세션의 앞 작업이 끝나길 기다리는 중...')
+            lk.acquire()
+        try:
+            res = self._run_cli_direct_once(room_id, msg_id, provider, *args, **kwargs)
+            out = res.get('output') or ''
+            if res.get('status') != 'done' and re.search(r'active writer|thread-store conflict|thread/resume failed', out):
+                self.set_session_id(room_id, session_key, '')
+                if on_status:
+                    on_status('세션 충돌 감지 → 새 세션으로 자동 재시도')
+                res = self._run_cli_direct_once(room_id, msg_id, provider, *args, **kwargs)
+                out = res.get('output') or ''
+            if res.get('status') != 'done' and re.search(r'RESOURCE_EXHAUSTED|quota reached|usage limit|rate limit|429', out, re.I):
+                m = re.search(r'Resets in\s+([0-9hms]+)', out)
+                when = f' (재설정까지 {m.group(1)})' if m else ''
+                res['output'] = (
+                    f'[사용량 한도 도달]{when} {PROVIDER_LABELS.get(provider, provider)} 구독 사용량이 소진되었습니다. '
+                    f'다른 AI(@aily / @codex / @claude / @agy)로 이어서 진행하세요.\n\n--- 원문 ---\n{out[:600]}'
+                )
+            return res
+        finally:
+            lk.release()
+
+    def _run_cli_direct_once(
+        self,
+        room_id,
+        msg_id,
+        provider,
+        workdir,
+        user_prompt,
+        include_history=True,
+        use_session=True,
+        mode='read-only',
+        model=None,
+        ssh_host=None,
+        remote_workdir=None,
+        image_path=None,
+        on_chunk=None,
+        on_status=None,
+    ):
+        if provider not in CLI_PROVIDERS:
+            return {'provider': provider, 'status': 'failed', 'output': f'지원하지 않는 CLI: {provider}', 'elapsed': 0.0}
+
+        session_key = f'{provider}@{ssh_host}' if ssh_host else provider
+        existing_sid = self.get_session_id(room_id, session_key) if use_session else None
+        effective_prompt = user_prompt
+        if image_path and provider in ('agy', 'claude'):
+            effective_prompt = f'[첨부 스크린샷 이미지: {image_path}]\n위 이미지 파일을 직접 확인한 뒤 아래 요청에 답하세요.\n\n{user_prompt}'
+        full_input = self.build_context_text(
+            room_id,
+            provider,
+            effective_prompt,
+            include_history=include_history,
+            has_session=bool(existing_sid),
+            mode=mode,
+        )
+        t0 = time.monotonic()
+
+        try:
+            if ssh_host:
+                ssh_exe = find_cli_path('ssh')
+                if not ssh_exe and self._cli_runner is None:
+                    raise ValueError('ssh.exe를 찾을 수 없습니다.')
+                remote_cmd = build_remote_cli_command(
+                    provider,
+                    session_id=existing_sid,
+                    mode=mode,
+                    model=model,
+                    remote_workdir=remote_workdir,
+                )
+                cmd = build_ssh_command(ssh_exe or 'ssh', ssh_host, remote_cmd)
+                cwd = None
+                stdin_data = full_input
+            else:
+                wd = validate_workdir(workdir)
+                exe = find_cli_path(provider)
+                if not exe and self._cli_runner is None:
+                    raise ValueError(f'{provider} CLI를 찾을 수 없습니다.')
+                cmd = build_cli_command(
+                    provider,
+                    exe or f'{provider}.cmd',
+                    wd,
+                    full_input,
+                    session_id=existing_sid,
+                    mode=mode,
+                    model=model,
+                    image_path=image_path,
+                )
+                cwd = str(wd)
+                stdin_data = None if provider == 'agy' else full_input
+
+            if self._cli_runner is not None:
+                res = self._cli_runner(provider, cmd, full_input, cwd)
+                rc = int(res.get('returncode', 0))
+                raw_lines = (res.get('stdout') or '').splitlines()
+                err = redact((res.get('stderr') or '')[:MAX_OUTPUT_CHARS]).strip()
+                new_sid = None if existing_sid == SESSION_LAST else existing_sid
+                text_parts = []
+                final_override = None
+                for ln in raw_lines:
+                    sid, piece, note = parse_stream_json_line(provider, ln)
+                    if sid:
+                        new_sid = sid
+                    if note == 'RESULT_FINAL' and piece:
+                        final_override = piece
+                    elif piece:
+                        text_parts.append(piece)
+                out = redact((final_override if final_override is not None else ''.join(text_parts))[:MAX_OUTPUT_CHARS]).strip()
+                if use_session and new_sid:
+                    self.set_session_id(room_id, session_key, new_sid)
+                if on_chunk and out:
+                    on_chunk(out)
+                return {
+                    'provider': provider,
+                    'status': 'done' if rc == 0 else 'failed',
+                    'returncode': rc,
+                    'session_id': new_sid,
+                    'output': out or (f'[오류 · rc={rc}]\n{err}' if err else f'[응답 없음 · rc={rc}]'),
+                    'elapsed': round(time.monotonic() - t0, 2),
+                }
+
+            env, _ = subscription_safe_env()
+            creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                bufsize=1,
+                shell=False,
+                creationflags=creationflags,
+            )
+            with self._lock:
+                self._active_procs[msg_id] = proc
+
+            def _feed_stdin():
+                try:
+                    if stdin_data is not None and proc.stdin:
+                        proc.stdin.write(stdin_data)
+                        proc.stdin.flush()
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        if proc.stdin:
+                            proc.stdin.close()
+                    except OSError:
+                        pass
+
+            stderr_buf = []
+            def _drain_stderr():
+                try:
+                    if proc.stderr:
+                        for line in proc.stderr:
+                            if sum(len(x) for x in stderr_buf) < MAX_OUTPUT_CHARS:
+                                stderr_buf.append(line)
+                except OSError:
+                    pass
+
+            t_in = threading.Thread(target=_feed_stdin, daemon=True)
+            t_err = threading.Thread(target=_drain_stderr, daemon=True)
+            t_in.start()
+            t_err.start()
+
+            new_sid = None if existing_sid == SESSION_LAST else existing_sid
+            text_parts = []
+            final_override = None
+            timed_out = False
+
+            def _watchdog():
+                nonlocal timed_out
+                if proc.poll() is None:
+                    timed_out = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+            timer = None
+            if CLI_TIMEOUT_SECONDS and CLI_TIMEOUT_SECONDS > 0:
+                timer = threading.Timer(CLI_TIMEOUT_SECONDS, _watchdog)
+                timer.daemon = True
+                timer.start()
+
+            try:
+                if proc.stdout:
+                    for raw_line in proc.stdout:
+                        sid, piece, note = parse_stream_json_line(provider, raw_line)
+                        if sid and sid != new_sid:
+                            new_sid = sid
+                            if use_session:
+                                self.set_session_id(room_id, session_key, new_sid)
+                        if note == 'RESULT_FINAL' and piece:
+                            final_override = piece
+                            if on_chunk:
+                                on_chunk(redact(final_override[:MAX_OUTPUT_CHARS]))
+                        elif piece:
+                            text_parts.append(piece)
+                            if on_chunk:
+                                on_chunk(redact(''.join(text_parts)[:MAX_OUTPUT_CHARS]))
+                        elif note and on_status:
+                            on_status(note)
+                proc.wait(timeout=10)
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                t_in.join(timeout=2)
+                t_err.join(timeout=2)
+                with self._lock:
+                    self._active_procs.pop(msg_id, None)
+
+            rc = proc.returncode
+            err = redact(''.join(stderr_buf)[:MAX_OUTPUT_CHARS]).strip()
+            out = redact((final_override if final_override is not None else ''.join(text_parts))[:MAX_OUTPUT_CHARS]).strip()
+            elapsed = round(time.monotonic() - t0, 2)
+
+            if timed_out:
+                return {
+                    'provider': provider,
+                    'status': 'failed',
+                    'returncode': -1,
+                    'session_id': new_sid,
+                    'output': (out + '\n\n' if out else '') + f'[시간 초과] {CLI_TIMEOUT_SECONDS}초를 초과해 중단되었습니다.',
+                    'elapsed': elapsed,
+                }
+
+            display = out if out else (f'[오류 · rc={rc}]\n{err}' if err else f'[응답 없음 · rc={rc}]')
+            if rc != 0 and out and err:
+                display = f'{out}\n\n[stderr · rc={rc}]\n{err}'
+            return {
+                'provider': provider,
+                'status': 'done' if rc == 0 else 'failed',
+                'returncode': rc,
+                'session_id': new_sid,
+                'output': display,
+                'elapsed': elapsed,
+            }
+        except Exception as exc:
+            return {
+                'provider': provider,
+                'status': 'failed',
+                'returncode': -1,
+                'session_id': existing_sid,
+                'output': f'[실행 실패] {redact(str(exc))}',
+                'elapsed': round(time.monotonic() - t0, 2),
+            }
+
+    # --- Direct SSH command execution (@ssh / @회사) ---
+    def run_ssh_command(self, msg_id, host, remote_command, on_chunk=None):
+        t0 = time.monotonic()
+        try:
+            ssh_exe = find_cli_path('ssh')
+            if not ssh_exe and self._ssh_runner is None:
+                raise ValueError('ssh.exe를 찾을 수 없습니다.')
+            cmd = build_ssh_command(ssh_exe or 'ssh', host, remote_command)
+
+            if self._ssh_runner is not None:
+                res = self._ssh_runner(host, cmd, remote_command)
+                rc = int(res.get('returncode', 0))
+                out = redact((res.get('stdout') or '')[:MAX_OUTPUT_CHARS]).strip()
+                err = redact((res.get('stderr') or '')[:MAX_OUTPUT_CHARS]).strip()
+                display = out if out else (f'[SSH 오류 · rc={rc}]\n{err}' if err else f'(출력 없음 · rc={rc})')
+                if on_chunk:
+                    on_chunk(display)
+                return {'provider': 'ssh', 'status': 'done' if rc == 0 else 'failed', 'returncode': rc, 'output': display, 'elapsed': round(time.monotonic() - t0, 2)}
+
+            creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+                shell=False,
+                creationflags=creationflags,
+            )
+            with self._lock:
+                self._active_procs[msg_id] = proc
+
+            acc = []
+            timed_out = False
+            def _wd():
+                nonlocal timed_out
+                if proc.poll() is None:
+                    timed_out = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+            timer = None
+            if SSH_TIMEOUT_SECONDS and SSH_TIMEOUT_SECONDS > 0:
+                timer = threading.Timer(SSH_TIMEOUT_SECONDS, _wd)
+                timer.daemon = True
+                timer.start()
+            try:
+                if proc.stdout:
+                    for raw_line in iter(proc.stdout.readline, b''):
+                        line = _smart_decode(raw_line)
+                        if sum(len(x) for x in acc) < MAX_OUTPUT_CHARS:
+                            acc.append(line)
+                            if on_chunk:
+                                on_chunk(redact(''.join(acc)))
+                proc.wait(timeout=10)
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                with self._lock:
+                    self._active_procs.pop(msg_id, None)
+
+            rc = proc.returncode
+            out = redact(''.join(acc)[:MAX_OUTPUT_CHARS]).strip()
+            elapsed = round(time.monotonic() - t0, 2)
+            if timed_out:
+                out = (out + '\n' if out else '') + f'[SSH 시간 초과: {SSH_TIMEOUT_SECONDS}s]'
+            elif not out:
+                out = f'(출력 없음 · rc={rc})'
+            return {'provider': 'ssh', 'status': 'done' if rc == 0 and not timed_out else 'failed', 'returncode': rc, 'output': out, 'elapsed': elapsed}
+        except Exception as exc:
+            return {'provider': 'ssh', 'status': 'failed', 'returncode': -1, 'output': f'[SSH 실패] {redact(str(exc))}', 'elapsed': round(time.monotonic() - t0, 2)}
+
+    # --- Local AILY records and lookups through the Windows API ---
+    def run_aily(
+        self,
+        room_id,
+        user_prompt,
+        model='auto',
+        include_history=True,
+        on_chunk=None,
+        msg_id=None,
+        workdir=None,
+        space='auto',
+        local_api_url=None,
+        user_requested=False,
+    ):
+        t0 = time.monotonic()
+        history_msgs = []
+        if include_history:
+            for m in self.list_messages(room_id, limit=6, sender='user'):
+                history_msgs.append({'role': 'user', 'content': redact((m['content'] or '')[:600])})
+
+        if self._aily_runner is not None:
+            messages = [{'role': 'system', 'content': 'AILY'}] + history_msgs + [{'role': 'user', 'content': redact(user_prompt)}]
+            chunks = self._aily_runner(messages, model)
+            acc = []
+            for ch in chunks:
+                acc.append(ch)
+                if on_chunk:
+                    on_chunk(redact(''.join(acc)))
+            return {
+                'provider': 'aily',
+                'status': 'done',
+                'backend': 'mock',
+                'output': redact(''.join(acc)),
+                'elapsed': round(time.monotonic() - t0, 2),
+            }
+
+        key = _read_aily_key()
+        if not key:
+            return {
+                'provider': 'aily',
+                'status': 'failed',
+                'backend': 'none',
+                'output': f'[AILY 연결 불가] 인증 키 파일을 찾을 수 없습니다 ({KEYFILE}).',
+                'elapsed': 0.0,
+            }
+
+        # The Windows API enforces the room's record and lookup scope.
+        base_local = (local_api_url or AILY_LOCAL_API).rstrip('/')
+        local_payload = {
+            'prompt': redact(user_prompt),
+            'model': model if model in AILY_MODELS else 'auto',
+            'history': history_msgs,
+            'room_id': room_id,
+            'workdir': str(workdir or DEFAULT_WORKDIR),
+            'space': space if space in AILY_SPACES else 'auto',
+            'use_control': True,
+            'use_memory': True,
+            'use_index': True,
+            'use_skills': True,
+            'allow_memory_write': user_requested,
+        }
+        local_req = urllib.request.Request(
+            f'{base_local}/api/v1/aily/stream',
+            data=json.dumps(local_payload, ensure_ascii=False).encode('utf-8'),
+            headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
+        )
+        acc = []
+        meta_info = {}
+        try:
+            with _OPENER.open(local_req, timeout=300) as resp:
+                for raw_line in resp:
+                    if not raw_line.startswith(b'data:'):
+                        continue
+                    data_part = raw_line[5:].strip()
+                    if not data_part or data_part == b'[DONE]':
+                        continue
+                    try:
+                        pkt = json.loads(data_part.decode('utf-8', errors='replace'))
+                    except ValueError:
+                        continue
+                    if isinstance(pkt.get('meta'), dict):
+                        meta_info.update(pkt['meta'])
+                        jid = meta_info.get('job_id')
+                        if msg_id and jid:
+                            with self._lock:
+                                self._active_aily_jobs[msg_id] = {'job_id': jid, 'backend': 'local'}
+                    for ch in pkt.get('choices', []) or []:
+                        delta = (ch.get('delta') or {}).get('content') or ''
+                        if delta:
+                            acc.append(delta)
+                            if on_chunk:
+                                on_chunk(redact(''.join(acc)))
+            text = redact(''.join(acc)).strip() or '(빈 응답)'
+            return {
+                'provider': 'aily',
+                'status': 'done',
+                'backend': 'v0.9.1',
+                'meta': meta_info,
+                'output': text,
+                'elapsed': round(time.monotonic() - t0, 2),
+            }
+        except urllib.error.HTTPError as exc:
+            try:
+                err_txt = exc.read().decode('utf-8', errors='replace')
+                err_obj = json.loads(err_txt)
+                msg = err_obj.get('message') or err_obj.get('error') or err_txt
+            except Exception:
+                msg = str(exc)
+            if exc.code == 409:
+                return {
+                    'provider': 'aily',
+                    'status': 'failed',
+                    'backend': 'v0.9.1',
+                    'output': f'[AILY 작업 중(409)] 다른 AILY 응답이 진행 중입니다. 잠시 후 다시 시도하세요. ({redact(msg)[:120]})',
+                    'elapsed': round(time.monotonic() - t0, 2),
+                }
+            return {
+                'provider': 'aily',
+                'status': 'failed',
+                'backend': 'v0.9.1',
+                'output': f'[AILY 백엔드 오류 {exc.code}] {redact(msg)[:200]}',
+                'elapsed': round(time.monotonic() - t0, 2),
+            }
+        except (urllib.error.URLError, OSError):
+            return {
+                'provider': 'aily',
+                'status': 'failed',
+                'backend': 'none',
+                'output': '로컬 기억 서버에 연결할 수 없습니다. 저장 여부를 확인할 수 없습니다.',
+                'elapsed': round(time.monotonic() - t0, 2),
+            }
+        finally:
+            if msg_id:
+                with self._lock:
+                    self._active_aily_jobs.pop(msg_id, None)

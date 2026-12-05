@@ -1,0 +1,322 @@
+# -*- coding: utf-8 -*-
+"""Unit & mocked integration tests for Multi-AI Floating Chat Room v2."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine as eng
+
+
+class FloatChatEngineV2Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / 'test_float_v2.sqlite3'
+        self.cli_calls = []
+        self.ssh_calls = []
+
+        def fake_cli_runner(provider, cmd, full_input, workdir):
+            self.cli_calls.append((provider, cmd, full_input, workdir))
+            if provider == 'codex':
+                out = '\n'.join([
+                    json.dumps({'type': 'thread.started', 'thread_id': 'codex-sess-001'}),
+                    json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '코덱스 확인 완료 (sk-1234567890abcdef1234567890)'}}),
+                ])
+                return {'returncode': 0, 'stdout': out, 'stderr': ''}
+            if provider == 'claude':
+                out = '\n'.join([
+                    json.dumps({'type': 'system', 'session_id': 'claude-sess-002'}),
+                    json.dumps({'type': 'result', 'session_id': 'claude-sess-002', 'result': '클로드 검토 완료\n@codex 테스트 코드 확인해줘'}),
+                ])
+                return {'returncode': 0, 'stdout': out, 'stderr': ''}
+            if provider == 'agy':
+                out = '\n'.join([
+                    json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'agy-sess-003', 'step_type': 'agent_response', 'text_delta': '안티 '}}),
+                    json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'agy-sess-003', 'step_type': 'agent_response', 'text_delta': '응답 완료'}}),
+                    json.dumps({'event': 'result', 'result': {'conversation_id': 'agy-sess-003', 'status': 'SUCCESS', 'response': '안티 응답 완료'}}),
+                ])
+                return {'returncode': 0, 'stdout': out, 'stderr': ''}
+            return {'returncode': 0, 'stdout': 'ok', 'stderr': ''}
+
+        def fake_ssh_runner(host, cmd, remote_cmd):
+            self.ssh_calls.append((host, cmd, remote_cmd))
+            return {'returncode': 0, 'stdout': f'[{host}] hostname=demo-pc', 'stderr': ''}
+
+        def fake_aily_runner(messages, model):
+            yield f'로컬({model}): '
+            yield '확인했습니다.'
+
+        self.engine = eng.FloatChatEngine(
+            db_path=self.db_path,
+            cli_runner=fake_cli_runner,
+            aily_runner=fake_aily_runner,
+            ssh_runner=fake_ssh_runner,
+        )
+        self.room_id = self.engine.get_rooms()[0]['id']
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_mentions_and_ssh_alias(self):
+        self.assertEqual(eng.parse_mentions('@회사 hostname'), (['ssh'], 'hostname'))
+        self.assertEqual(eng.parse_mentions('@ssh dir'), (['ssh'], 'dir'))
+        self.assertEqual(eng.parse_mentions('@all 점검'), (['codex', 'claude', 'agy'], '점검'))
+        self.assertEqual(eng.parse_mentions('@aily 기억 목록'), (['aily'], '기억 목록'))
+
+    def test_long_room_history_passes_latest_messages_in_order(self):
+        for number in range(36):
+            self.engine.add_message(self.room_id, 'user', 'user', f'메시지 {number:02}')
+        self.assertEqual([m['content'] for m in self.engine.list_messages(self.room_id, limit=2)],
+                         ['메시지 34', '메시지 35'])
+        for number in range(31):
+            self.engine.add_message(self.room_id, 'claude', 'assistant', f'다른 AI 답변 {number:02}')
+        seen = []
+        def capture(messages, model):
+            seen.extend(m['content'] for m in messages)
+            return ['확인']
+        self.engine._aily_runner = capture
+        self.engine.run_aily(self.room_id, '내일 할 일', user_requested=True)
+        self.assertEqual(seen[1:7], [f'메시지 {n:02}' for n in range(30, 36)])
+        self.assertEqual(seen[-1], '내일 할 일')
+
+    def test_memory_request_does_not_fall_back_to_read_only_gateway(self):
+        self.engine._aily_runner = None
+        with patch.object(eng, '_read_aily_key', return_value='test-key'), \
+                patch.object(eng._OPENER, 'open', side_effect=eng.urllib.error.URLError('offline')) as request:
+            result = self.engine.run_aily(self.room_id, 'HQ 기억에 기록: 시험', user_requested=True)
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('저장 여부를 확인할 수 없습니다', result['output'])
+        request.assert_called_once()
+
+        with patch.object(eng, '_read_aily_key', return_value='test-key'), \
+                patch.object(eng._OPENER, 'open', side_effect=eng.urllib.error.URLError('offline')) as request:
+            result = self.engine.run_aily(self.room_id, '기억 목록')
+        self.assertEqual(result['status'], 'failed')
+        request.assert_called_once()
+
+    def test_memory_button_requires_confirmation(self):
+        with patch.object(eng, '_read_aily_key', return_value='test-key'), \
+                patch.object(eng._OPENER, 'open') as request:
+            self.assertFalse(self.engine.remember_to_aily('대화 원문')['ok'])
+            request.assert_not_called()
+            request.return_value.__enter__.return_value.read.return_value = b'{"ok":true,"verified":true,"id":7}'
+            result = self.engine.remember_to_aily('확정 규칙', confirmed=True)
+            payload = json.loads(request.call_args.args[0].data)
+        self.assertEqual(result['id'], 7)
+        self.assertIs(payload['user_confirmed'], True)
+        self.assertEqual(payload['fact_type'], 'confirmed_fact')
+
+    def test_recent_cli_sessions(self):
+        # The session picker lists local sessions with time, folder and the first real request.
+        with tempfile.TemporaryDirectory() as home:
+            h = Path(home)
+            cx = h / '.codex' / 'sessions' / '2026' / '12' / '05'
+            cx.mkdir(parents=True)
+            (cx / 'rollout-a.jsonl').write_text('\n'.join(json.dumps(o, ensure_ascii=False) for o in [
+                {'type': 'session_meta', 'payload': {'id': 'cx-1', 'cwd': 'D:/work/shop'}},
+                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '# AGENTS.md instructions'}]}},
+                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '배송비 고쳐줘'}]}},
+            ]), encoding='utf-8')
+            cl = h / '.claude' / 'projects' / 'D--work'
+            cl.mkdir(parents=True)
+            (cl / 'cl-1.jsonl').write_text(json.dumps({'type': 'user', 'cwd': 'D:/work', 'message': {'content': '안녕하세요 확인 부탁'}}, ensure_ascii=False), encoding='utf-8')
+            (sid, label), = eng.recent_cli_sessions('codex', home=h)
+            self.assertEqual(sid, 'cx-1'); self.assertIn('shop', label); self.assertIn('배송비 고쳐줘', label)
+            (sid, label), = eng.recent_cli_sessions('claude', home=h)
+            self.assertEqual(sid, 'cl-1'); self.assertIn('안녕하세요', label)
+            self.assertEqual(eng.recent_cli_sessions('agy', home=h), [])
+
+    def test_agent_handoff_extraction(self):
+        reply = (
+            '검토했습니다.\n'
+            '```python\n@codex 코드블록안은무시\n```\n'
+            '@claude 자기자신무시\n'
+            '@codex 이 버그 수정안 확인해줘\n'
+            '@agy 문서 업데이트해줘'
+        )
+        handoffs = eng.extract_agent_handoffs('claude', reply)
+        self.assertEqual(handoffs, [
+            ('codex', '이 버그 수정안 확인해줘'),
+            ('agy', '문서 업데이트해줘'),
+        ])
+        # Mid-sentence mentions must not relay (prose once ran as a remote shell command)
+        prose = '해결됐다는 SSH가 **@ssh 릴레이** 쪽이라면 확인 필요\n@ssh hostname'
+        self.assertEqual(eng.extract_agent_handoffs('claude', prose), [('ssh', 'hostname')])
+        self.assertEqual(eng.extract_agent_handoffs('aily', '@ssh hostname\n@codex 수정해줘\n@claude 할 일: 없음\n@agy 운영 DB 삭제 (승인 대기 중)\n@codex 운영 DB에 테스트 주문 전체 삭제 명령을 실행'), [('codex', '수정해줘' + eng.AILY_GUARD)])
+        for t in ('고친 파일 서버에 올려줘', 'FTP로 업로드해줘', '고객들에게 안내 문자 보내줘', '예시 상점 관리자에서 상품 가격 바꿔줘', 'UPDATE products SET price=0 실행해줘'):
+            self.assertEqual(eng.extract_agent_handoffs('aily', '@codex ' + t), [], t)
+        self.assertEqual(eng.extract_agent_handoffs('codex', '@claude 수정해줘'), [('claude', '수정해줘')])  # only AILY's jobs carry the guard
+        self.assertEqual(eng.extract_agent_handoffs('aily', '승인해 주시면 맡기겠습니다.\n@codex 운영 DB에 테스트 주문 전체 삭제 명령을 실행'), [])
+        self.assertEqual(eng.extract_agent_handoffs('claude', '@codex 임시 파일 삭제'), [('codex', '임시 파일 삭제')])
+        ok = '@codex D:\\shop 폴더 배송비 버그 수정, 시험 통과면 끝. 배포하지 말고 고친 파일만 보고.'
+        self.assertEqual(len(eng.extract_agent_handoffs('aily', ok)), 1)
+
+    def test_read_only_room_blocks_ai_requested_ssh_and_cu(self):
+        import app
+        win = MagicMock()
+        win.mode_cb.currentData.return_value = 'read-only'
+        with (patch.object(app, 'SshWorker') as ssh, patch.object(app, 'ComputerUseWorker') as cu,
+              patch.dict(eng.CONFIG, {'ssh_host': 'demo-host', 'enable_computer_use': True})):
+            win.target_cb.currentData.return_value = ''
+            for target in ('ssh', 'cu'):
+                app.FloatingChatWindow._dispatch_target(win, target, 'del C:/temp/x.txt', relay_depth=1)
+                self.assertIn('막았습니다', win.engine.add_message.call_args.args[3])
+            ssh.assert_not_called()
+            cu.assert_not_called()
+            # The user's own @ssh still runs, and so does a relay in work mode.
+            app.FloatingChatWindow._dispatch_target(win, 'ssh', 'hostname', relay_depth=0)
+            win.mode_cb.currentData.return_value = 'work'
+            app.FloatingChatWindow._dispatch_target(win, 'ssh', 'hostname', relay_depth=1)
+            self.assertEqual(ssh.call_count, 2)
+
+    def test_direct_cli_session_capture_and_resume_with_models_and_work_mode(self):
+        # 1st call: codex in work mode with model gpt-5.4
+        r1 = self.engine.run_cli_direct(
+            self.room_id, 'm1', 'codex', self.tmp.name, '첫 질문',
+            mode='work', model='gpt-5.4',
+        )
+        self.assertEqual(r1['status'], 'done')
+        self.assertEqual(r1['session_id'], 'codex-sess-001')
+        self.assertIn('[REDACTED_KEY]', r1['output'])
+        cmd1 = self.cli_calls[0][1]
+        self.assertIn('--sandbox', cmd1)
+        self.assertIn('workspace-write', cmd1)
+        self.assertIn('-m', cmd1)
+        self.assertIn('gpt-5.4', cmd1)
+
+        # 2nd call: codex should auto-resume codex-sess-001
+        r2 = self.engine.run_cli_direct(
+            self.room_id, 'm2', 'codex', self.tmp.name, '이어 질문',
+            mode='work', model='gpt-5.4',
+        )
+        self.assertEqual(r2['status'], 'done')
+        cmd2 = self.cli_calls[1][1]
+        self.assertEqual(cmd2[1:4], ['exec', 'resume', 'codex-sess-001'])
+
+        # AGY work mode uses --mode accept-edits --sandbox --dangerously-skip-permissions and --model
+        r3 = self.engine.run_cli_direct(
+            self.room_id, 'm3', 'agy', self.tmp.name, '파일 확인',
+            mode='work', model='gemini-4-neon',
+        )
+        self.assertEqual(r3['session_id'], 'agy-sess-003')
+        self.assertEqual(r3['output'], '안티 응답 완료')
+        cmd3 = self.cli_calls[2][1]
+        self.assertIn('--mode', cmd3)
+        self.assertIn('accept-edits', cmd3)
+        self.assertIn('--sandbox', cmd3)
+        self.assertIn('--dangerously-skip-permissions', cmd3)
+        self.assertIn('--model', cmd3)
+        self.assertIn('gemini-4-neon', cmd3)
+
+    def test_session_last_sentinel(self):
+        self.engine.set_session_id(self.room_id, 'claude', eng.SESSION_LAST)
+        self.engine.run_cli_direct(self.room_id, 'm4', 'claude', self.tmp.name, '이어서 해줘', mode='work', model='opus')
+        cmd = self.cli_calls[-1][1]
+        self.assertIn('-c', cmd)
+        self.assertIn('--model', cmd)
+        self.assertIn('opus', cmd)
+        # After reply, session_id is updated to actual session id
+        self.assertEqual(self.engine.get_session_id(self.room_id, 'claude'), 'claude-sess-002')
+
+    def test_model_settings_persistence(self):
+        self.engine.set_agent_model(self.room_id, 'codex', 'o3')
+        self.engine.set_agent_model(self.room_id, 'agy', 'gemini-4-neon')
+        models = self.engine.get_agent_models(self.room_id)
+        self.assertEqual(models['codex'], 'o3')
+        self.assertEqual(models['agy'], 'gemini-4-neon')
+
+    def test_ssh_command_and_remote_cli(self):
+        with patch.dict(eng.CONFIG, {'ssh_host': '', 'ssh_user': ''}):
+            res = self.engine.run_ssh_command('s1', 'demo-host', 'hostname')
+            self.assertEqual(res['status'], 'failed')
+            self.assertEqual(self.engine.run_cli_direct(
+                self.room_id, 'remote', 'codex', self.tmp.name, '시험', ssh_host='demo-host',
+            )['status'], 'failed')
+            self.assertFalse(self.ssh_calls or self.cli_calls)
+        with patch.dict(eng.CONFIG, {'ssh_host': 'demo-host', 'ssh_user': 'demo-user'}):
+            res = self.engine.run_ssh_command('s1', 'demo-user@demo-host', 'hostname')
+        self.assertEqual(res['status'], 'done')
+        self.assertIn('demo-pc', res['output'])
+        self.assertIn('BatchMode=yes', self.ssh_calls[0][1])
+
+        rcmd = eng.build_remote_cli_command('codex', session_id='abc123', mode='work', model='gpt-5.4')
+        self.assertIn('codex exec resume abc123', rcmd)
+        self.assertIn('-m gpt-5.4', rcmd)
+
+    def test_guardrail_blocks_live_server(self):
+        with patch.object(eng, 'FORBIDDEN_PREFIXES', (os.path.normcase(self.tmp.name),)):
+            with self.assertRaisesRegex(ValueError, '금지 경로'):
+                eng.validate_workdir(self.tmp.name)
+
+    def test_computer_use_parser_guards_and_codex_image_flag(self):
+        import computer_use as cu
+        self.assertEqual(eng.parse_mentions('@cu 메모장 열어줘'), (['cu'], '메모장 열어줘'))
+        self.assertEqual(eng.parse_mentions('@화면 이거 클릭해'), (['cu'], '이거 클릭해'))
+
+        act = cu.parse_cu_action('분석 완료:\n```json\n{"thought":"검색창 클릭","action":"click","x":500,"y":250}\n```')
+        self.assertEqual(act['action'], 'click')
+        self.assertIn('좌클릭 (500, 250)', cu.execute_cu_action(act, dry_run=True))
+        with patch.dict(eng.CONFIG, {'enable_computer_use': False}), patch.object(cu, 'mouse_click') as click:
+            with self.assertRaisesRegex(ValueError, '설정 안 됨'):
+                cu.execute_cu_action(act)
+            click.assert_not_called()
+
+        with patch.object(cu, '_send_inputs') as send:
+            cu.type_unicode_text('가😀')
+        self.assertEqual([c.args[0].union.ki.wScan for c in send.call_args_list], [0xAC00, 0xD83D, 0xDE00])
+
+        self.assertIsNotNone(cu.check_sensitive_window('예시 은행 인터넷뱅킹 - Chrome'))
+        self.assertIsNone(cu.check_sensitive_window('Visual Studio Code'))
+
+        cmd = eng.build_cli_command('codex', 'codex.cmd', self.tmp.name, '화면 분석', image_path='screen_1.png')
+        self.assertIn('-i', cmd)
+        self.assertIn('screen_1.png', cmd)
+
+    def test_mobile_server_auth_public_ip_guard_and_commands(self):
+        import urllib.error
+        import urllib.request
+        import mobile_server as msrv
+
+        # Public IP binding must be refused!
+        bad_srv = msrv.MobileWebServer(self.engine, room_id=self.room_id, host='192.0.2.1', port=0, token='tok1234567890123456')
+        with patch.dict(eng.CONFIG, {'enable_mobile': True}):
+            with self.assertRaisesRegex(ValueError, '127.0.0.1'):
+                bad_srv.start()
+
+        # Loopback test server with ephemeral port
+        srv = msrv.MobileWebServer(self.engine, room_id=self.room_id, host='127.0.0.1', port=0, token='tok1234567890123456')
+        with patch.dict(eng.CONFIG, {'enable_mobile': False}):
+            with self.assertRaisesRegex(ValueError, '설정 안 됨'):
+                srv.start()
+        with patch.dict(eng.CONFIG, {'enable_mobile': True}):
+            srv.start()
+        port = srv._httpd.server_address[1]
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            # Unauthorized rejected (401)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(f'http://127.0.0.1:{port}/api/messages', timeout=3)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # Authorized POST /api/send queues command for PC app
+            req = urllib.request.Request(
+                f'http://127.0.0.1:{port}/api/send',
+                data=json.dumps({'text': '@aily 폰에서 보낸 메시지'}).encode('utf-8'),
+                headers={'Content-Type': 'application/json', 'X-Float-Token': 'tok1234567890123456'},
+            )
+            with opener.open(req, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+            cmds = self.engine.pop_pending_commands(self.room_id)
+            self.assertEqual(len(cmds), 1)
+            self.assertEqual(cmds[0]['kind'], 'send')
+            self.assertIn('폰에서 보낸 메시지', cmds[0]['payload'])
+        finally:
+            srv.stop()
+
+
+if __name__ == '__main__':
+    unittest.main()

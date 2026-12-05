@@ -1,0 +1,47 @@
+# SQLite databases and sidecar files
+*.sqlite
+*.sqlite3
+*.db
+*-wal
+*-shm
+*-journal
+
+# Logs, exports, and runtime data
+*.log
+AILY-*.md
+exports/
+float_chat/screenshots/
+pc_model.txt
+models/
+*.gguf
+
+# Backups and caches
+backup-*/
+exec-backups/
+*.bak
+*.backup
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.venv/
+.DS_Store
+Thumbs.db
+
+# Local configuration and credentials
+aily_config.json
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+.env
+.env.*
+
+# Internal release preparation and test data
+CODEX_TASK.md
+CODEX_REPORT.md
+.test-runtime/
+
+# internal work notes
+CODEX_*.md
