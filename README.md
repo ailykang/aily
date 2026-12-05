@@ -1,72 +1,69 @@
-# AILY Local AI
+# AILY
 
-AILY는 로컬 언어 모델과 문서 검색, 대화 기록, 작업 인계 기능을 한곳에서 사용하는 개인 작업 공간입니다. 웹 작업 공간과 Windows 플로팅 톡방을 제공하며, 선택적으로 다른 AI의 로컬 CLI에 작업을 위임하거나 Mac에서 모델을 실행할 수 있습니다.
+**내 PC의 무료 로컬 AI가 Claude·Codex·Antigravity에게 일을 나눠 맡기고 결과를 정리합니다.**
 
-## 구성
+AILY는 Windows PC에서 돌아가는 개인 AI 작업 공간입니다. 질문은 내 PC의 로컬 모델이 먼저 받고, 큰 일은 이미 쓰고 있는 AI 도구(Codex CLI·Claude Code·Antigravity CLI)에 나눠 맡깁니다. 비싼 AI는 꼭 필요한 일에만 쓰게 됩니다.
 
-- `aily_local_ai_v04.py`는 웹 작업 공간을 시작합니다. 검색·증분 색인·SQLite 대화 기록·승인 기반 작업 위임을 제공합니다.
-- `float_chat/run_float_chat.pyw`는 Windows 플로팅 톡방을 시작합니다. AILY와 설치된 AI CLI를 사용할 수 있습니다.
-- `mac_gateway_v04.py`는 Mac의 `llama-server`를 실행하고 인증된 로컬 요청을 처리합니다.
-- `aily_config.example.json`에는 공개용 설정 예시가 들어 있습니다.
+![톡방 예시 화면: 로컬 AI가 Codex와 Claude에게 일을 나누고 결과를 정리한다](docs/images/talkroom.png)
 
-## 요구사항
+*예시 화면입니다. 대화 내용은 설명용으로 만든 것입니다.*
 
-- Python 3.12 이상
-- Windows 플로팅 톡방에는 PySide6
-- 모델 추론에는 llama.cpp의 `llama-server`와 GGUF 모델 파일
-- Mac 게이트웨이와 톡방 SSH를 사용할 때는 인증이 설정된 OpenSSH
+- **로컬 우선**: 대화·문서 색인·기억이 모두 내 PC에 저장됩니다. 서버는 `127.0.0.1`에만 열립니다.
+- **AI 팀 지휘**: 톡방에서 `@codex`, `@claude`, `@agy`로 일을 맡기고, 로컬 AI가 결과를 요약합니다. 삭제·배포·외부 전송처럼 되돌리기 어려운 일은 사용자 승인 없이 넘기지 않습니다.
+- **내 문서로 답하기**: 고른 폴더의 문서를 찾아 근거와 함께 답합니다.
+- **설치 한 번**: `install.cmd`가 PC 사양에 맞는 모델 서버와 모델을 준비합니다.
 
-## 설치 및 실행
+## 필요한 컴퓨터
 
-1. 저장소를 내려받고 작업 폴더에서 `aily_config.example.json`을 `aily_config.json`으로 복사합니다. 문서 기능을 사용하려면 `search_roots` 또는 `index_roots`에 접근을 허용할 폴더를 지정합니다.
-2. llama.cpp를 설치한 뒤 PC에서 모델 서버를 실행합니다. 아래 모델 경로는 실제 파일에 맞게 바꿉니다.
+Windows 10 또는 11의 x64 PC, Python 3.12 이상, 설치 파일과 모델을 받을 인터넷 연결이 필요합니다. 모델 파일 외에 프로그램과 임시 파일을 저장할 공간을 확보해 주세요. NVIDIA 그래픽 드라이버가 인식되면 설치 프로그램이 CUDA용 모델 서버를 준비합니다.
 
-   ```powershell
-   llama-server -m .\models\Qwen3-4B-Instruct-2507-Q4_K_M.gguf --host 127.0.0.1 --port 8790 --slots -c 4096
-   ```
+| 시스템 메모리 (RAM) | NVIDIA 그래픽 메모리 (VRAM) | 추천 모델 | 모델 크기 (약) |
+| --- | --- | --- | --- |
+| 16GB 미만 | 제한 없음 | Qwen3 1.7B Q8_0 | 1.8GB |
+| 16GB 이상 | 아래 행의 조건을 충족하지 않는 PC | Qwen3 4B Instruct Q4_K_M | 2.5GB |
+| 24GB 이상 | 8GB 이상 | Qwen3 30B-A3B Q4_K_M (MoE) | 18.6GB |
 
-3. `python aily_local_ai_v04.py`를 실행한 뒤 브라우저에서 `http://127.0.0.1:8765`를 엽니다.
-4. 톡방을 사용하려면 `python -m pip install PySide6`로 의존성을 설치한 뒤 `python float_chat/run_float_chat.pyw`를 실행합니다. Windows에서 `.\INSTALL_V04.ps1 -NoAutoStart`를 실행하면 웹 시작 바로가기를 만들고 톡방의 로컬 백엔드 호출용 키를 생성합니다. 별도 설치 폴더는 `-InstallDir`로 지정할 수 있습니다.
+표는 추천 기준입니다. 운영체제와 다른 프로그램이 사용 중인 메모리에 따라 속도가 달라집니다. 설치 화면에서 다운로드 주소와 정확한 크기를 확인할 수 있습니다.
 
-PC 모델을 바꾸는 기능은 사용자가 만든 Windows 예약 작업을 호출합니다. 예약 작업이 `pc_choice_file`의 파일명을 읽어 `pc_model_dir`의 모델을 띄우도록 구성하고, 해당 이름을 `pc_task_name`에 저장합니다. 예약 작업을 사용하지 않으면 `pc_task_name`을 빈 문자열로 지정할 수 있습니다.
+## 5분 설치
 
-### Mac에서 추론하는 경우
+아래 단계로 설치를 시작할 수 있습니다. 모델을 내려받고 처음 여는 시간은 인터넷 속도와 PC 사양에 따라 달라집니다.
 
-Mac 로그인 계정의 `~/local-ai/llama.cpp/build/bin/llama-server`에 실행 파일을 두고, `~/local-ai/models/`에 `Qwen3-0.6B-Q8_0.gguf`, `Qwen3-1.7B-Q8_0.gguf`, `Qwen3-4B-Instruct-2507-Q4_K_M.gguf`를 둡니다. Mac 데스크톱에 로그인한 상태에서 Windows 설치 스크립트에 `-MacTarget demo-user@demo-host`를 전달하면 해당 계정에 게이트웨이와 인증 키가 설치됩니다. SSH에 등록한 호스트 별칭도 쓸 수 있습니다. Mac에서 직접 설치할 때는 `~/local-ai/v04-runtime-<구분값>/`에 게이트웨이, 설치 스크립트, 일치하는 `api.key`를 두고 `bash install_mac_v04.sh --account demo-user`를 실행합니다.
+1. **내려받아 압축을 풉니다.** 이 페이지 위쪽의 초록색 **Code** 버튼 → **Download ZIP**으로 받고, 압축을 푼 폴더의 `install.cmd`를 두 번 클릭합니다. 검은 설치 창에 `[1/5] Python과 PC 사양을 확인합니다`가 표시됩니다.
+2. **PC 확인과 서버 설치를 기다립니다.** Python이 준비되어 있으면 `[2/5]`에서 톡방 구성 요소를 준비하고, `[3/5]`에서 PC에 맞는 공식 llama.cpp를 받습니다.
+3. **추천 모델을 확인합니다.** `[4/5]`에서 모델 이름, Hugging Face 다운로드 주소, 파일 크기가 나옵니다. `y`를 입력하고 Enter를 누르면 다운로드가 시작됩니다.
+4. **브라우저에서 시작합니다.** `[5/5]`에서 바탕화면과 시작 메뉴에 **AILY**, **AILY 톡방**을 만들고 브라우저를 엽니다. 첫 화면에서 모델 파일과 서버 상태를 확인합니다. `PC 모델 서버 켜짐`이 표시되면 대화를 시작할 수 있습니다.
 
-다른 장치에서 Mac의 로컬 게이트웨이를 사용하려면 SSH 터널을 열고 클라이언트의 `mac_gateway_url`을 `http://127.0.0.1:8080`으로 설정합니다.
+기본 설치 위치는 `%LOCALAPPDATA%\AILY`입니다. 설치 폴더를 바꾸려면 압축을 푼 폴더에서 PowerShell을 열고 아래 명령을 실행합니다.
 
 ```powershell
-ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 demo-user@demo-host
+.\install.cmd -InstallDir C:\AILY
 ```
 
-## 설정
+업데이트할 때는 진행 중인 대화를 마친 뒤 최신 공개본에서 같은 설치 위치로 다시 실행합니다. 기존 설정과 대화가 보존됩니다. 업데이트 전에 켜져 있던 AILY에는 PC를 다시 시작하면 새 버전이 적용됩니다.
 
-환경변수가 JSON 파일보다 우선하며, JSON 파일에 없는 항목에는 기본값을 사용합니다. 환경변수 이름은 설정 키를 대문자로 바꿔 `AILY_`를 붙입니다. 배열과 객체는 JSON으로, 불리언은 `true` 또는 `false`로 입력합니다. 상대 경로는 프로그램 폴더 기준입니다. 설정 변경 뒤 프로그램을 다시 실행합니다.
+## 처음 쓰기
 
-| 설정 | 기본값 | 용도 |
-| --- | --- | --- |
-| `control_dir` | 빈 문자열 | 관제 폴더. 비워 두면 관제 조회와 연동을 끕니다. |
-| `search_roots` | `[]` | 파일 탐색과 작업 대상 선택을 허용할 폴더 목록 |
-| `index_roots` | `[]` | 색인이 비어 있을 때 초기 색인할 폴더 목록. 설정된 관제 폴더도 검색과 초기 색인 대상에 포함됩니다. |
-| `forbidden_roots` | `[]` | 승인 기반 실행과 톡방 CLI 작업에서 제외할 보호 폴더 목록 |
-| `pc_model_dir` | `models` | PC 모델 파일 폴더 |
-| `pc_models` | Qwen3 4B 예시 1개 | GGUF 파일명과 메뉴에 표시할 이름 |
-| `pc_choice_file` | `pc_model.txt` | 예약 작업이 읽는 모델 선택 파일 |
-| `pc_server_url` | `http://127.0.0.1:8790` | PC llama-server 주소 |
-| `pc_task_name` | `AILY PC Model` | PC 모델 전환용 Windows 예약 작업 이름 |
-| `mac_gateway_url` | 빈 문자열 | Mac 게이트웨이 주소. 비워 두면 Mac 추론을 사용하지 않습니다. |
-| `ssh_host` | 빈 문자열 | 톡방에서 사용할 SSH 호스트 또는 별칭. 비워 두면 SSH 실행을 끕니다. |
-| `ssh_user` | 빈 문자열 | 톡방 SSH 로그인 사용자. 비워 두면 SSH 설정의 기본 사용자를 따릅니다. |
-| `enable_mobile` | `false` | 토큰을 요구하는 루프백 전용 모바일 웹 서버 |
-| `enable_computer_use` | `false` | Windows 화면을 읽고 입력을 수행하는 Computer Use |
+- **대화하기**. **AILY**를 열고 질문창에 “하루 일정을 세 단계로 정리하는 방법을 알려 줘”처럼 입력한 뒤 **보내기**를 누릅니다.
+- **문서 폴더 추가하기**. 첫 화면 카드 또는 **문서 폴더 설정**에서 파일 탐색기의 주소 표시줄에 나온 전체 폴더 경로를 붙여 넣고 **저장**을 누릅니다. 파일 이름은 오른쪽 **파일 탐색**에서 검색합니다. 문서 본문까지 검색하려면 오른쪽 **증분 색인**을 누릅니다. 파일을 선택해 미리 본 뒤 “선택한 문서의 핵심 내용을 세 줄로 요약해 줘”라고 물어보세요.
+- **톡방 열기**. **AILY 톡방** 바로가기에서 AILY를 선택해 말을 걸 수 있습니다. 모델이 준비되는 동안 잠시 기다려 주세요.
 
-관제 폴더의 `RULES.md`에는 공통 규칙을, `RESUME.md`에는 `프로젝트 | 인계 문서의 절대 경로 | 설명` 형식의 마크다운 표를 둡니다. `PROJECTS.md`, `BACKLOG.md`, `mailbox/DECISIONS.md`도 선택적으로 연결할 수 있습니다. 인계 문서가 관제 폴더 밖에 있으면 해당 문서의 상위 폴더를 검색 허용 목록에 추가합니다.
+## 자주 묻는 문제
 
-## 보안
+- **Python이 없다고 나옵니다.** PowerShell에서 `winget install Python.Python.3.12`를 실행하세요. 설치가 끝나면 새 창에서 `install.cmd`를 다시 엽니다.
+- **모델이 느립니다.** 다른 앱을 닫고 첫 답변이 끝날 때까지 기다려 보세요. 더 작은 모델을 직접 설정하려면 고급 설명서의 PC 모델 설정을 참고하세요. [고급 설명서](docs/ADVANCED.md)
+- **포트가 이미 사용 중입니다.** 브라우저 작업 공간은 `8765`, 모델 서버는 `8790`을 씁니다. 해당 포트를 사용하는 프로그램을 확인해 직접 닫은 뒤 **AILY**를 다시 여세요. 설치 폴더의 `aily_launcher.log`, `aily_model.log`에서 시작 오류를 확인할 수 있습니다.
+- **백신이나 Windows가 경고합니다.** 내려받은 공개본의 출처와 경고에 표시된 파일을 확인하세요. 판단하기 어렵다면 경고 화면과 파일 이름을 공개본 배포처에 문의하세요.
+- **지우고 싶습니다.** PowerShell에서 압축을 푼 폴더로 이동해 `.\install.cmd -Uninstall`을 실행하세요. 다른 위치에 설치했다면 같은 `-InstallDir`를 전달합니다. 해당 설치의 바로가기와 연결된 모델 예약 작업만 정리하고 대화, 설정, 모델은 설치 폴더에 보존합니다.
 
-서버는 `127.0.0.1`에서 시작합니다. 대화와 색인은 로컬 SQLite에 저장됩니다. 모델 게이트웨이와 외부 CLI를 사용하면 선택한 파일·색인 발췌·대화 맥락이 해당 대상으로 전달될 수 있습니다. 개인 문서가 있는 상위 폴더 전체를 검색 대상으로 지정하지 말고, SSH나 Computer Use를 켜기 전에 실행 권한을 확인하세요. 토큰 보관과 취약점 제보 방법은 [보안 정책](SECURITY.md)을 참고하세요.
+## 개인정보와 보안
+
+웹 작업 공간과 기본 모델 서버는 내 PC의 `127.0.0.1`에서 열립니다.  
+대화와 문서 색인은 PC에 저장됩니다. AILY에서 사용할 문서 폴더만 추가하세요.  
+외부 AI 연동을 직접 켜면 연동 대상에 선택한 자료가 전달될 수 있습니다. [보안 정책](SECURITY.md)
+
+Mac 게이트웨이, SSH 터널, 환경변수, 고급 설치는 별도 설명서에 있습니다. [고급 설명서](docs/ADVANCED.md)
 
 ## English summary
 
-AILY is a local AI workspace with a browser interface, document indexing, SQLite conversation history, and a Windows floating chat. Run `python aily_local_ai_v04.py` with Python 3.12+ and a local llama.cpp server. The floating chat requires PySide6. Optional SSH execution, mobile access, and Computer Use are disabled by default.
+AILY is a local-first AI workspace for Windows: a free model on your own PC answers first and hands bigger jobs to the AI CLIs you already use (Codex, Claude Code, Antigravity), asking you before anything irreversible. Run `install.cmd`, confirm the recommended model download, then open AILY or AILY 톡방. Python 3.12 or later is required. Conversations and document indexes are stored locally.

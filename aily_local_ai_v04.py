@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """AILY v0.4.1 Windows workspace. Requires the existing v0.3 module beside this file."""
 import argparse, hashlib, hmac, json, os, re, secrets, sqlite3, subprocess, threading, time, urllib.request, urllib.error, uuid, webbrowser
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html import escape
 
-from aily_config import CONFIG, INDEX_ROOTS, LOCAL_KEYFILE, configured_path
+from aily_config import CONFIG, INDEX_ROOTS, LOCAL_KEYFILE, configured_path, load_config
 import aily_local_ai_v03 as old
 import aily_index_v05 as idx
 import aily_tools_v07 as tools
@@ -82,18 +83,20 @@ PC_CHOICE=configured_path(CONFIG['pc_choice_file'])
 PC_MODELS=CONFIG['pc_models']
 PC_TASK=CONFIG['pc_task_name']
 _PC={'t':-99.0,'up':False,'file':'','switch':0.0}
+_PC_PROBE_LOCK=threading.Lock()
 
 def pc_up():
     # shortcut: health is cached 30 s, so a PC server stopped mid-answer fails that one answer; pin per job if that bites.
-    if time.monotonic()-_PC['t']>30:
-        try:
-            OPENER.open(PC_API+'/health',timeout=1).close(); was=_PC['up']; _PC['up']=True; _PC['switch']=0.0
+    with _PC_PROBE_LOCK:
+        if time.monotonic()-_PC['t']>(30 if _PC['up'] else 3):
             try:
-                with OPENER.open(PC_API+'/props',timeout=2) as r: _PC['file']=Path(json.load(r).get('model_path','')).name
-            except Exception: pass
-            if not was: threading.Thread(target=pc_warm,daemon=True).start()
-        except Exception: _PC['up']=False
-        _PC['t']=time.monotonic()
+                OPENER.open(PC_API+'/health',timeout=1).close(); was=_PC['up']; _PC['up']=True; _PC['switch']=0.0
+                try:
+                    with OPENER.open(PC_API+'/props',timeout=2) as r: _PC['file']=Path(json.load(r).get('model_path','')).name
+                except Exception: pass
+                if not was: threading.Thread(target=pc_warm,daemon=True).start()
+            except Exception: _PC['up']=False
+            _PC['t']=time.monotonic()
     # While a model switch loads, stay on the PC so answers fail plainly instead of silently using the Mac.
     return _PC['up'] or time.monotonic()<_PC['switch']
 
@@ -634,6 +637,72 @@ def _verify_local_api_auth(headers):
         return False
     return len(key)>=16 and hmac.compare_digest(provided.encode(),key.encode())
 
+
+def onboarding_status():
+    with LOCK:
+        needs_folder = not CONFIG['search_roots'] or not CONFIG['index_roots']
+    file_present = any((PC_DIR / name).is_file() for name in PC_MODELS)
+    pc_up()
+    return {'needs_folder': needs_folder, 'model_file': file_present, 'model_server': _PC['up']}
+
+
+def save_document_folder(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError('문서 폴더의 전체 경로를 입력하세요.')
+    path = Path(raw.strip())
+    if not path.is_absolute() or path.drive.startswith('\\\\') or '..' in path.parts:
+        raise ValueError('이 PC에 있는 문서 폴더의 전체 경로를 입력하세요.')
+    if any(old.blocked(part) for part in path.parts[1:]):
+        raise ValueError('보호 대상 경로입니다.')
+
+    config_path = BASE / 'aily_config.json'
+    with LOCK:
+        settings = load_config(config_path)
+        forbidden = [BASE, KEYFILE.parent, *(configured_path(p) for p in settings['forbidden_roots'])]
+        for root in forbidden:
+            if path.is_relative_to(root) or root.is_relative_to(path):
+                raise ValueError('보호 폴더 또는 보호 폴더를 포함하는 경로는 추가할 수 없습니다.')
+        if not path.is_dir():
+            raise ValueError('폴더가 없습니다. 파일 탐색기에서 경로를 확인하세요.')
+        if any(old.reparse(p) for p in (path, *path.parents)):
+            raise ValueError('바로가기와 연결된 폴더는 추가할 수 없습니다.')
+        path = path.resolve(strict=True)
+        if any(path.is_relative_to(root) or root.is_relative_to(path) for root in forbidden):
+            raise ValueError('보호 대상 경로입니다.')
+
+        try:
+            values = json.loads(config_path.read_text(encoding='utf-8-sig'))
+        except FileNotFoundError:
+            values = {}
+        root_keys = ('search_roots', 'index_roots')
+        if all('AILY_' + key.upper() in os.environ for key in root_keys):
+            raise ValueError('문서 폴더가 환경변수로 설정되어 있습니다. 환경변수에서 경로를 변경하세요.')
+        tmp = None
+        try:
+            for key in root_keys:
+                roots = values.setdefault(key, [])
+                if not isinstance(roots, list) or not all(isinstance(p, str) and p.strip() for p in roots):
+                    raise ValueError(f'{key} 설정을 확인하세요.')
+                if path not in [configured_path(p) for p in roots]:
+                    roots.append(str(path))
+            with NamedTemporaryFile(mode='w', encoding='utf-8', dir=BASE, delete=False) as out:
+                tmp = Path(out.name)
+                json.dump(values, out, ensure_ascii=False, indent=2)
+                out.write('\n')
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, config_path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+        for key in root_keys:
+            CONFIG[key] = settings[key] if 'AILY_' + key.upper() in os.environ else values[key]
+        INDEX_ROOTS[:] = [configured_path(p) for p in CONFIG['index_roots']]
+        old.ROOTS[:] = list(dict.fromkeys([*(configured_path(p) for p in CONFIG['search_roots']),
+                                          *INDEX_ROOTS, *([agent.CONTROL_DIR] if agent.CONTROL_DIR else [])]))
+    return {'saved': True, 'folder': str(path), 'index_enabled': path in INDEX_ROOTS}
+
 def _api_health():
     snap=_self_snapshot()
     with LOCK: active_id=ACTIVE
@@ -978,9 +1047,50 @@ HTML=r'''<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="
 .found{font-size:13px;margin:8px 0}.found summary{cursor:pointer}.found div{max-height:45vh;overflow:auto;background:#151b20;padding:10px 12px;border-radius:8px;margin-top:6px}
 .chat-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:5px}.chat-delete{padding:5px 6px;font-size:12px}
 .markdown{white-space:normal}.markdown p{white-space:pre-wrap;margin:0 0 .65em}.markdown p:last-child{margin-bottom:0}.markdown pre,.table-scroll{overflow-x:auto}.markdown pre{background:#151b20;padding:12px;border-radius:8px;white-space:pre}.markdown code{font-family:monospace;background:#151b20}.markdown table{border-collapse:collapse}.markdown th,.markdown td{border:1px solid #546068;padding:5px 9px;text-align:left}.markdown blockquote{border-left:3px solid #64818b;margin:0;padding-left:12px}.markdown a{color:#b4e5dc}
-</style></head><body><div class="layout"><aside><h1>AILY Local AI</h1><p class="muted">v0.9.1 · 개인 AI 워크스페이스</p><button class="wide primary" id="new">＋ 새 대화</button><h2>대화 기록</h2><div id="chats"></div><div class="panel"><button id="export" class="wide">대화 내보내기</button></div></aside><main><header><h1 id="title">새 대화</h1><div id="model" class="muted">Mac 연결 확인 중</div></header><div id="messages" class="messages"></div><div class="composer"><textarea id="question" placeholder="질문 또는 읽을 파일 경로와 절 제목을 입력하세요."></textarea><div class="toolbar"><select id="mode" aria-label="모델"><option value="auto">자동 모델 선택</option><option value="fast">0.6B · 빠른 분류</option><option value="normal">1.7B · 일반</option><option value="deep">4B · 심층</option></select><select id="threads" aria-label="CPU"><option value="2">CPU 2스레드</option><option value="1">CPU 1스레드</option></select><label>컨텍스트 <select id="context"><option value="2048">2,048</option><option value="4096" selected>4,096</option><option value="8192">8,192 · 시험용</option></select></label><label>출력 상한 <input id="output" type="number" min="64" max="4096" value="768" style="width:80px"></label><button id="send" class="primary">보내기</button><button id="continue" hidden>이어서 생성</button><button id="stop" class="danger" disabled>중단</button></div><div class="toolbar"><label class="check"><input type="checkbox" id="usememory" checked>승인 저장 기억·Skill 참조</label><label class="check"><input type="checkbox" id="useindex" checked>색인 인계기록 참조</label><label class="check"><input type="checkbox" id="cache" checked>동일 분석 재사용</label><label class="check"><input type="checkbox" id="attach">오른쪽 선택 파일 첨부</label></div><div id="status" class="stat" aria-live="polite"></div></div></main><aside><h2>멀티 AI 오케스트레이터 (v0.8)</h2><p id="orchcli" class="muted">CLI 확인 중…</p><label>프로젝트 (HQ 연동)</label><select id="orchproj" aria-label="프로젝트"></select><label>작업 폴더</label><input id="orchdir" value="__WORK_DIR__" placeholder="폴더 경로"><div class="toolbar"><select id="orchai" aria-label="담당 AI"><option value="auto">자동 추천</option><option value="codex">Codex (설계·구현·감사)</option><option value="claude">Claude (고난도·교차검증)</option><option value="gemini">Gemini (복합개발·최적화)</option></select><select id="orchmode" aria-label="권한"><option value="read-only" selected>read-only</option><option value="workspace-write">workspace-write</option></select></div><textarea id="orchprompt" rows="3" placeholder="GPT·Claude·Gemini에게 넘길 작업 지시를 입력하세요."></textarea><div class="toolbar"><button id="orchpropose" class="primary">패킷 생성·승인 대기</button><button id="orchcopy">패킷 복사</button><button id="orchauth">인증 진단</button><button id="orchrefresh">새로고침</button></div><p id="orchstatus" class="muted"></p><div id="orchruns" class="results"></div><div class="panel"><h2>인계·문서 색인 (v0.5)</h2><label>색인 폴더</label><input id="indexroot" value="__INDEX_ROOT__" placeholder="폴더 경로"><div class="toolbar"><button id="indexsync" class="primary">증분 색인</button><button id="indexstatbtn">현황</button></div><p id="indexstatus" class="muted"></p><div id="indexroots" class="results"></div><label>색인 즉시 검색 (Python)</label><input id="indexq" placeholder="키워드·프로젝트명"><div class="toolbar"><button id="indexsearch">색인 검색</button></div><div id="indexhits" class="results"></div><div class="panel"><h2>파일 탐색</h2><label>검색 폴더</label><input id="root" value="__SEARCH_ROOT__"/><label>파일명 검색어</label><input id="query" placeholder="인계, report"><div class="toolbar"><button id="search">파일 검색</button><button id="scan">인계 후보</button></div><p id="scanstatus" class="muted"></p><div id="results" class="results"></div></div><div class="panel"><h2>파일 읽기</h2><label>파일 경로</label><input id="path" placeholder="예: /workspace/handoff.md"><label>절 이름 (선택)</label><input id="section" placeholder="11/29 인계"><div class="toolbar"><button id="read">미리보기</button><button id="clear">선택 해제</button></div><p id="readstatus" class="muted"></p><textarea id="preview" rows="7" readonly></textarea></div><div class="panel"><h2>장기 기억</h2><input id="memtitle" placeholder="제목"><textarea id="memtext" rows="4" placeholder="검증한 지식·요약 저장 (원문과 구분 표시)"></textarea><div class="toolbar"><button id="memsave">기억 저장</button><button id="memlist">목록</button></div><div id="memresults" class="results"></div></div><div class="panel"><h2>검증된 Skills (v0.6)</h2><input id="skillname" placeholder="작업 절차 이름"><input id="skillkw" placeholder="트리거 키워드 (예: 색인, 백업, 배포)"><textarea id="skillsteps" rows="4" placeholder="성공 검증된 단계별 절차"></textarea><div class="toolbar"><button id="skillsave">Skill 저장</button><button id="skilllist">목록</button></div><div id="skillresults" class="results"></div></div><div class="panel"><h2>읽기 전용 조회 도구 (v0.7)</h2><select id="toolname" aria-label="읽기 전용 도구"><option value="dir_summary">폴더 요약 (크기·확장자·최근파일)</option><option value="text_grep">본문 검색 (Python grep)</option><option value="file_diff">두 파일 비교 (diff)</option><option value="git_readonly">Git 읽기 전용 상태·커밋</option><option value="system_readonly">시스템·디스크·DB 현황</option></select><input id="toolroot" value="__SEARCH_ROOT__" placeholder="폴더/저장소 또는 파일 A 경로"><input id="toolarg" placeholder="검색어 또는 비교 파일 B 경로"><div class="toolbar"><button id="toolrun" class="primary">조회 실행</button><button id="toolcopy">질문창에 첨부</button><button id="toolaudit">감사 이력</button></div><p id="toolstatus" class="muted"></p><textarea id="toolout" rows="7" readonly placeholder="읽기 전용 조회 결과가 여기에 표시됩니다."></textarea></div><div class="panel"><h2>승인 기반 실행 (v0.7+)</h2><select id="execaction" aria-label="실행 작업"><option value="write_text_file">텍스트 파일 작성/수정 (자동 백업)</option><option value="run_python_script">Python 스크립트 실행 (.py)</option><option value="git_local_commit">로컬 Git 커밋 (push 없음)</option></select><input id="execpath" placeholder="대상 파일 또는 저장소 경로"><input id="execmeta" placeholder="Python 인자 또는 Git 커밋 파일(쉼표 구분)"><textarea id="execcontent" rows="4" placeholder="파일 내용 또는 Git 커밋 메시지"></textarea><div class="toolbar"><button id="execpropose" class="primary">실행 제안</button><button id="execrefresh">대기열</button></div><p id="execstatus" class="muted"></p><div id="execqueue" class="results"></div></div><div class="panel"><h2>도메인 지식·용어 설정 (v0.9)</h2><input id="knkey" placeholder="키 (예: term:지피티)"><textarea id="knval" rows="3" placeholder="해석 기준·규칙 (코드 수정 없이 변경 가능)"></textarea><div class="toolbar"><button id="knsave">지식 저장</button><button id="knlist">목록</button><button id="selfinfo">자기 인식</button></div><div id="knresults" class="results"></div></div><div class="panel"><h2>저장된 분석</h2><button id="analyses">분석 기록 조회</button><div id="analysisresults" class="results"></div></div></aside></div><script>
+.setup{position:static}.setup h2{margin-top:0}.setup input{margin-bottom:8px}#setup-toggle{margin-top:8px}
+</style></head><body><div class="layout"><aside><h1>AILY Local AI</h1><p class="muted">v0.9.1 · 개인 AI 워크스페이스</p><button class="wide primary" id="new">＋ 새 대화</button><h2>대화 기록</h2><div id="chats"></div><div class="panel"><button id="export" class="wide">대화 내보내기</button></div></aside><main><header><h1 id="title">새 대화</h1><div id="model" class="muted">모델 서버 확인 중</div><button id="setup-toggle" aria-controls="setup" aria-expanded="false">문서 폴더 설정</button></header><section id="setup" class="composer setup" hidden aria-labelledby="setup-title">
+<h2 id="setup-title">처음 시작하기</h2>
+<p id="setup-model" aria-live="polite">모델 상태 확인 중</p>
+<p id="setup-help" class="muted"></p>
+<form id="setup-form">
+<label for="setup-folder">문서 폴더의 전체 경로 (선택)</label>
+<input id="setup-folder" placeholder="예: C:\AILY\문서" required>
+<button id="setup-save" class="primary" type="submit">저장</button>
+</form>
+<p id="setup-message" role="status"></p>
+</section><div id="messages" class="messages"></div><div class="composer"><textarea id="question" placeholder="질문 또는 읽을 파일 경로와 절 제목을 입력하세요."></textarea><div class="toolbar"><select id="mode" aria-label="모델"><option value="auto">자동 모델 선택</option><option value="fast">0.6B · 빠른 분류</option><option value="normal">1.7B · 일반</option><option value="deep">4B · 심층</option></select><select id="threads" aria-label="CPU"><option value="2">CPU 2스레드</option><option value="1">CPU 1스레드</option></select><label>컨텍스트 <select id="context"><option value="2048">2,048</option><option value="4096" selected>4,096</option><option value="8192">8,192 · 시험용</option></select></label><label>출력 상한 <input id="output" type="number" min="64" max="4096" value="768" style="width:80px"></label><button id="send" class="primary">보내기</button><button id="continue" hidden>이어서 생성</button><button id="stop" class="danger" disabled>중단</button></div><div class="toolbar"><label class="check"><input type="checkbox" id="usememory" checked>승인 저장 기억·Skill 참조</label><label class="check"><input type="checkbox" id="useindex" checked>색인 인계기록 참조</label><label class="check"><input type="checkbox" id="cache" checked>동일 분석 재사용</label><label class="check"><input type="checkbox" id="attach">오른쪽 선택 파일 첨부</label></div><div id="status" class="stat" aria-live="polite"></div></div></main><aside><h2>멀티 AI 오케스트레이터 (v0.8)</h2><p id="orchcli" class="muted">CLI 확인 중…</p><label>프로젝트 (HQ 연동)</label><select id="orchproj" aria-label="프로젝트"></select><label>작업 폴더</label><input id="orchdir" value="__WORK_DIR__" placeholder="폴더 경로"><div class="toolbar"><select id="orchai" aria-label="담당 AI"><option value="auto">자동 추천</option><option value="codex">Codex (설계·구현·감사)</option><option value="claude">Claude (고난도·교차검증)</option><option value="gemini">Gemini (복합개발·최적화)</option></select><select id="orchmode" aria-label="권한"><option value="read-only" selected>read-only</option><option value="workspace-write">workspace-write</option></select></div><textarea id="orchprompt" rows="3" placeholder="GPT·Claude·Gemini에게 넘길 작업 지시를 입력하세요."></textarea><div class="toolbar"><button id="orchpropose" class="primary">패킷 생성·승인 대기</button><button id="orchcopy">패킷 복사</button><button id="orchauth">인증 진단</button><button id="orchrefresh">새로고침</button></div><p id="orchstatus" class="muted"></p><div id="orchruns" class="results"></div><div class="panel"><h2>인계·문서 색인 (v0.5)</h2><label>색인 폴더</label><input id="indexroot" value="__INDEX_ROOT__" placeholder="폴더 경로"><div class="toolbar"><button id="indexsync" class="primary">증분 색인</button><button id="indexstatbtn">현황</button></div><p id="indexstatus" class="muted"></p><div id="indexroots" class="results"></div><label>색인 즉시 검색 (Python)</label><input id="indexq" placeholder="키워드·프로젝트명"><div class="toolbar"><button id="indexsearch">색인 검색</button></div><div id="indexhits" class="results"></div><div class="panel"><h2>파일 탐색</h2><label>검색 폴더</label><input id="root" value="__SEARCH_ROOT__"/><label>파일명 검색어</label><input id="query" placeholder="인계, report"><div class="toolbar"><button id="search">파일 검색</button><button id="scan">인계 후보</button></div><p id="scanstatus" class="muted"></p><div id="results" class="results"></div></div><div class="panel"><h2>파일 읽기</h2><label>파일 경로</label><input id="path" placeholder="예: /workspace/handoff.md"><label>절 이름 (선택)</label><input id="section" placeholder="11/29 인계"><div class="toolbar"><button id="read">미리보기</button><button id="clear">선택 해제</button></div><p id="readstatus" class="muted"></p><textarea id="preview" rows="7" readonly></textarea></div><div class="panel"><h2>장기 기억</h2><input id="memtitle" placeholder="제목"><textarea id="memtext" rows="4" placeholder="검증한 지식·요약 저장 (원문과 구분 표시)"></textarea><div class="toolbar"><button id="memsave">기억 저장</button><button id="memlist">목록</button></div><div id="memresults" class="results"></div></div><div class="panel"><h2>검증된 Skills (v0.6)</h2><input id="skillname" placeholder="작업 절차 이름"><input id="skillkw" placeholder="트리거 키워드 (예: 색인, 백업, 배포)"><textarea id="skillsteps" rows="4" placeholder="성공 검증된 단계별 절차"></textarea><div class="toolbar"><button id="skillsave">Skill 저장</button><button id="skilllist">목록</button></div><div id="skillresults" class="results"></div></div><div class="panel"><h2>읽기 전용 조회 도구 (v0.7)</h2><select id="toolname" aria-label="읽기 전용 도구"><option value="dir_summary">폴더 요약 (크기·확장자·최근파일)</option><option value="text_grep">본문 검색 (Python grep)</option><option value="file_diff">두 파일 비교 (diff)</option><option value="git_readonly">Git 읽기 전용 상태·커밋</option><option value="system_readonly">시스템·디스크·DB 현황</option></select><input id="toolroot" value="__SEARCH_ROOT__" placeholder="폴더/저장소 또는 파일 A 경로"><input id="toolarg" placeholder="검색어 또는 비교 파일 B 경로"><div class="toolbar"><button id="toolrun" class="primary">조회 실행</button><button id="toolcopy">질문창에 첨부</button><button id="toolaudit">감사 이력</button></div><p id="toolstatus" class="muted"></p><textarea id="toolout" rows="7" readonly placeholder="읽기 전용 조회 결과가 여기에 표시됩니다."></textarea></div><div class="panel"><h2>승인 기반 실행 (v0.7+)</h2><select id="execaction" aria-label="실행 작업"><option value="write_text_file">텍스트 파일 작성/수정 (자동 백업)</option><option value="run_python_script">Python 스크립트 실행 (.py)</option><option value="git_local_commit">로컬 Git 커밋 (push 없음)</option></select><input id="execpath" placeholder="대상 파일 또는 저장소 경로"><input id="execmeta" placeholder="Python 인자 또는 Git 커밋 파일(쉼표 구분)"><textarea id="execcontent" rows="4" placeholder="파일 내용 또는 Git 커밋 메시지"></textarea><div class="toolbar"><button id="execpropose" class="primary">실행 제안</button><button id="execrefresh">대기열</button></div><p id="execstatus" class="muted"></p><div id="execqueue" class="results"></div></div><div class="panel"><h2>도메인 지식·용어 설정 (v0.9)</h2><input id="knkey" placeholder="키 (예: term:지피티)"><textarea id="knval" rows="3" placeholder="해석 기준·규칙 (코드 수정 없이 변경 가능)"></textarea><div class="toolbar"><button id="knsave">지식 저장</button><button id="knlist">목록</button><button id="selfinfo">자기 인식</button></div><div id="knresults" class="results"></div></div><div class="panel"><h2>저장된 분석</h2><button id="analyses">분석 기록 조회</button><div id="analysisresults" class="results"></div></div></aside></div><script>
 const $=x=>document.getElementById(x), token='__TOKEN__';let cid=null,busy=false,jid=null,activeChats=[],live=null,polling=false,switching=false;
 async function api(path,body={}){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw Error(j.error||'요청 실패');return j}
+let setupOpened=false, setupRequired=false;
+function renderSetup(){
+  $('setup').hidden=!(setupOpened||setupRequired);
+  $('setup-toggle').setAttribute('aria-expanded',String(!$('setup').hidden));
+}
+async function refreshSetup(){
+  const s=await api('/onboarding/status');
+  setupRequired=s.needs_folder||!s.model_file;
+  renderSetup();
+  $('setup-model').textContent=(s.model_file?'모델 파일 있음':'모델 파일 없음')+' · '+(s.model_server?'PC 모델 서버 켜짐':'PC 모델 서버 준비 안 됨');
+  $('setup-help').textContent=!s.model_file?'설치 프로그램에서 모델 다운로드를 완료하세요.':!s.model_server?'모델이 준비될 때까지 기다려 주세요. 계속 연결되지 않으면 AILY 바로가기를 다시 여세요.':'아래 질문창에서 바로 대화할 수 있습니다.';
+}
+function showSetupError(e){$('setup-message').textContent=e.message}
+$('setup-toggle').onclick=()=>{
+  setupOpened=setupRequired||!setupOpened;renderSetup();
+  if(!$('setup').hidden)$('setup-folder').focus();
+  refreshSetup().catch(showSetupError);
+};
+$('setup-form').onsubmit=async e=>{
+  e.preventDefault();$('setup-save').disabled=true;
+  try{
+    const r=await api('/onboarding/save',{folder:$('setup-folder').value});
+    $('root').value=r.folder;
+    if(r.index_enabled)$('indexroot').value=r.folder;
+    $('setup-folder').value='';
+    $('setup-message').textContent=r.index_enabled?'저장했습니다. 본문 검색을 하려면 오른쪽에서 증분 색인을 눌러 주세요.':'저장했습니다. 색인 폴더는 환경변수 설정을 따릅니다.';
+    setupOpened=true;await refreshSetup();
+  }catch(e){showSetupError(e)}finally{$('setup-save').disabled=false}
+};
+refreshSetup().catch(showSetupError);setInterval(()=>refreshSetup().catch(()=>{}),5000);
 function inline(node, text){
   const tokens=/`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
   let end=0;
@@ -1272,12 +1382,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200,_api_remember(j))
             except ConnectionError: return
             except Exception as e: return self.json(400,{'error':str(e)})
-        if self.headers.get('Host')!=f'{HOST}:{PORT}' or self.headers.get('Origin')!=ORIGIN or not hmac.compare_digest(self.headers.get('X-Local-Token','').encode(),TOKEN.encode()): return self.json(403,{'error':'허용되지 않은 요청'})
+        token_ok=hmac.compare_digest(self.headers.get('X-Local-Token','').encode(),TOKEN.encode())
+        if not token_ok and self.path in ('/onboarding/status','/onboarding/save'):
+            return self.json(401,{'error':'인증이 필요합니다. AILY 화면을 새로고침하세요.'})
+        if self.headers.get('Host')!=f'{HOST}:{PORT}' or self.headers.get('Origin')!=ORIGIN or not token_ok: return self.json(403,{'error':'허용되지 않은 요청'})
         try:
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=2*1024*1024: raise ValueError('요청 크기 제한 초과')
             j=json.loads(self.rfile.read(n)); route=self.path
-            if route=='/new': r={'cid':old.new_chat()}
+            if route=='/onboarding/status': r=onboarding_status()
+            elif route=='/onboarding/save': r=save_document_folder(j.get('folder'))
+            elif route=='/new': r={'cid':old.new_chat()}
             elif route=='/chats': r={'chats':old.chats()}
             elif route=='/chat/delete': r=delete_chat(j.get('cid'))
             elif route=='/history': r={'messages':old.history(j['cid']),'can_continue':continuation(j['cid']) is not None}

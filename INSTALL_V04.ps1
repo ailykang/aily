@@ -5,17 +5,13 @@
     [string]$MacTarget
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'install_common.ps1')
 $base = [IO.Path]::GetFullPath($InstallDir)
 $source = $PSScriptRoot
 $stamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8)
 $backup = Join-Path $base "backup-v04-$stamp"
 $remoteDir = "local-ai/v04-runtime-$stamp"
-function Check-Native([string]$step) { if ($LASTEXITCODE -ne 0) { throw "$step failed (exit $LASTEXITCODE)." } }
 New-Item -ItemType Directory -Force -Path $base | Out-Null
-$runtime = @('aily_config.py','aily_config.example.json','aily_launcher.pyw','aily_local_ai_v03.py',
-    'aily_local_ai_v04.py','aily_index_v05.py','aily_tools_v07.py','aily_exec_v07.py','aily_orch_v08.py',
-    'aily_agent_v09.py','float_chat/app.py','float_chat/engine.py','float_chat/computer_use.py',
-    'float_chat/mobile_server.py','float_chat/run_float_chat.pyw','float_chat/run_float_chat.bat')
 foreach ($name in ($runtime + @('mac_gateway_v04.py','install_mac_v04.sh','setup_helper.py'))) {
     if (!(Test-Path -LiteralPath (Join-Path $source $name))) { throw "Missing package file: $name" }
 }
@@ -56,14 +52,7 @@ foreach ($item in @(@($desktop,'desktop.lnk'),@($startup,'startup.lnk'))) {
     if (Test-Path -LiteralPath $shortcut) { Copy-Item -LiteralPath $shortcut -Destination (Join-Path $backup $item[1]) }
 }
 # API key remains outside the workspace; never echoed or placed on command line.
-$keyDir = Join-Path $env:LOCALAPPDATA 'AILYLocalAI'
-$keyFile = Join-Path $keyDir 'api.key'
-New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
-& $python (Join-Path $source 'setup_helper.py') key $keyFile
-Check-Native 'API key setup'
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-& icacls.exe $keyFile /inheritance:r /grant:r "*${sid}:F" | Out-Null
-Check-Native 'Key ACL'
+$keyFile = Initialize-AilyKey $python $source
 if ($MacTarget) {
     $account = if ($MacTarget.Contains('@')) { $MacTarget.Split('@')[0] } else { '' }
     $accountArg = if ($account) { " --account '$account'" } else { '' }
@@ -74,14 +63,7 @@ if ($MacTarget) {
     & ssh $MacTarget "bash '$remoteDir/install_mac_v04.sh'$accountArg"; Check-Native 'Mac install'
     Write-Host "Mac gateway ready. For Windows access: ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 $MacTarget"
 }
-foreach ($name in $runtime) {
-    $from = Join-Path $source $name
-    $to = Join-Path $base $name
-    if ([IO.Path]::GetFullPath($from) -ne [IO.Path]::GetFullPath($to)) {
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
-        Copy-Item -LiteralPath $from -Destination $to -Force
-    }
-}
+Copy-AilyRuntime $source $base
 & $python -m py_compile (Join-Path $base 'aily_local_ai_v04.py') (Join-Path $base 'aily_launcher.pyw'); Check-Native 'Python syntax check'
 $ws = New-Object -ComObject WScript.Shell
 function Make-Shortcut([string]$folder,[string]$arguments) {

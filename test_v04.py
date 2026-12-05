@@ -78,6 +78,58 @@ def check_pc_route():
             finally: app.subprocess,app.PC_CHOICE,app.PC_DIR,app.PC_MODELS,app.PC_TASK,app.ACTIVE=old_sub,old_choice,old_dir,old_models,old_task,None
     finally: del app.OPENER.open; app._PC.clear(); app._PC.update(old_pc)
 
+def check_onboarding(_root):
+    # Windows temp lives under AppData, which AILY refuses as a document folder, so use a folder next to the tests.
+    with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).resolve().parent, ignore_cleanup_errors=True) as td:
+        _check_onboarding(pathlib.Path(td))
+
+
+def _check_onboarding(root):
+    docs = root / 'documents'
+    docs.mkdir()
+    previous = root / 'previous'
+    previous.mkdir()
+    protected = root / 'protected'
+    config_path = app.BASE / 'aily_config.json'
+    original = {'search_roots': [str(previous)], 'index_roots': [], 'forbidden_roots': [str(protected)],
+                'future_setting': {'keep': True}, 'enable_mobile': False}
+    config_path.write_text(json.dumps(original), encoding='utf-8')
+
+    def post(route, body, token=app.TOKEN, origin=None):
+        headers = {'Origin': origin or app.ORIGIN}
+        if token is not None:
+            headers['X-Local-Token'] = token
+        request = urllib.request.Request(app.ORIGIN + route, data=json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, json.load(error)
+
+    route = '/onboarding/save'
+    with patch.object(app, 'CONFIG', load_config(config_path)), patch.object(app, 'INDEX_ROOTS', []), \
+            patch.object(app.old, 'ROOTS', [previous]):
+        code, state = post('/onboarding/status', {})
+        assert code == 200 and state['needs_folder']
+        assert set(state) == {'needs_folder', 'model_file', 'model_server'}
+        assert post(route, {'folder': str(docs)}, token=None)[0] == 401
+        assert post(route, {'folder': str(docs)}, origin='http://demo-host')[0] == 403
+        for invalid in (root / 'missing', protected, root):
+            assert post(route, {'folder': str(invalid)})[0] == 400
+        with patch.object(app.os, 'replace', side_effect=PermissionError('시험 실패')):
+            assert post(route, {'folder': str(docs)})[0] == 400
+        assert json.loads(config_path.read_text(encoding='utf-8')) == original
+        assert list(app.BASE.iterdir()) == [config_path]
+        for _ in range(2):
+            assert post(route, {'folder': str(docs)}) == (200, {
+                'saved': True, 'folder': str(docs.resolve()), 'index_enabled': True})
+        assert json.loads(config_path.read_text(encoding='utf-8')) == dict(
+            original, search_roots=[str(previous), str(docs.resolve())], index_roots=[str(docs.resolve())])
+        assert app.old.safe_path(str(docs.resolve())) == docs.resolve()
+        assert not post('/onboarding/status', {})[1]['needs_folder']
+
+
 def main():
     check_pc_route()
     app._PC.update(t=time.monotonic()+10**9,up=False)  # the rest runs against the fake Mac gateway
@@ -201,6 +253,7 @@ def main():
         app.PORT=0; web=app.ThreadingHTTPServer(('127.0.0.1',0),app.Handler); app.PORT=web.server_port; app.ORIGIN=f'http://127.0.0.1:{app.PORT}'; threading.Thread(target=web.serve_forever,daemon=True).start()
         try:
             with urllib.request.urlopen(app.ORIGIN) as r: assert b'AILY Local AI v0.9' in r.read()
+            check_onboarding(root)
             def post(token,route='/history',cid=prev):
                 return urllib.request.urlopen(urllib.request.Request(app.ORIGIN+route,data=json.dumps({'cid':cid}).encode(),headers={'Origin':app.ORIGIN,'X-Local-Token':token,'Content-Type':'application/json'}))
             try: post('bad','/chat/delete'); raise AssertionError('CSRF')
