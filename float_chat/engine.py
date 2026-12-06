@@ -13,6 +13,7 @@ Features:
 from contextlib import contextmanager
 import datetime
 import json
+import logging
 import os
 import re
 import secrets
@@ -258,10 +259,16 @@ def extract_agent_handoffs(sender, text):
             continue
         # Only a line that starts with @mention (optionally after a bullet) is a callout;
         # mid-sentence mentions like "**@ssh 릴레이" once ran prose as a remote shell command.
-        m = re.match(r'(?:[-•*>]\s*)?@([A-Za-z가-힣0-9_-]+)\s+(.+)$', line_s)
+        # A numbered list item ("4. @codex …") counts too: AILY wrote one that was silently never sent (2026-12-06).
+        # So does markup or a particle around the name ("`@codex`는 …"), which AILY also wrote and lost.
+        plain = re.match(r'(?:[-•*>]\s*)?@([A-Za-z가-힣0-9_-]+)\s+(.+)$', line_s)
+        m = re.match(r'(?:(?:[-•*>]|\d{1,2}[.)])\s*)?[`*]*@([A-Za-z가-힣0-9_-]+)[`*]*(?:는|은|이|가|에게|한테|께)?\s+(.+)$', line_s)
         if not m:
             continue
-        mapped = MENTION_ALIASES.get(m.group(1).casefold())
+        tok = m.group(1).casefold()
+        mapped = MENTION_ALIASES.get(tok) or MENTION_ALIASES.get(re.sub(r'(?:는|은|이|가|에게|한테|께)$', '', tok))
+        if mapped in ('ssh', 'cu') and (not plain or MENTION_ALIASES.get(plain.group(1).casefold()) != mapped):
+            continue
         # A local model must not reach a remote shell or the desktop through the relay.
         if not mapped or mapped == 'all' or mapped == sender or mapped in seen or (sender == 'aily' and mapped in ('ssh', 'cu')):
             continue
@@ -300,6 +307,24 @@ def find_cli_path(provider):
         w = shutil.which('ssh.exe') or shutil.which('ssh')
         return str(w) if w and Path(w).is_file() else None
     return None
+
+
+ROLES_FILE = Path(__file__).with_name('agent_roles.md')
+
+
+def agent_roles(path=None):
+    """{name: strength} of the AIs AILY may hand work to: the user's roles file minus CLIs not installed."""
+    try:
+        text = Path(path or ROLES_FILE).read_text(encoding='utf-8-sig')
+    except OSError:
+        text = '@codex: 코드·데이터·기존 폴더 조사와 구현\n@claude: 기획·비교 분석·교차 검증\n@agy: 화면·디자인 시안과 웹 조사'
+    roles = {}
+    for line in text.splitlines():
+        m = re.match(r'@([A-Za-z]+)\s*[:：]\s*(.+)$', line.strip())
+        name = m.group(1).casefold() if m else ''
+        if name in CLI_PROVIDERS and name not in roles and find_cli_path(name):
+            roles[name] = m.group(2).strip()
+    return roles
 
 
 def _read_aily_key():
@@ -492,6 +517,10 @@ def detect_all_providers():
     return out
 
 
+# Reduce repeated tool context without changing the user's Codex configuration.
+CODEX_LEAN = ('-c', 'features.multi_agent=false', '-c', 'features.apps=false', '-c', 'memories.use_memories=false')
+
+
 def build_cli_command(provider, exe_path, workdir, prompt_text=None, session_id=None, mode='read-only', model=None, image_path=None):
     """Build CLI command with mode (read-only/work), model selection, session resume, optional image, and JSON streaming."""
     sid = (session_id or '').strip()
@@ -506,7 +535,7 @@ def build_cli_command(provider, exe_path, workdir, prompt_text=None, session_id=
                 cmd.append('--last')
             else:
                 cmd.append(sid)
-            cmd.extend(['--json', '--skip-git-repo-check'])
+            cmd.extend(['--json', '--skip-git-repo-check', *CODEX_LEAN])
             if img:
                 cmd.extend(['-i', img])
             if mdl:
@@ -514,7 +543,7 @@ def build_cli_command(provider, exe_path, workdir, prompt_text=None, session_id=
             cmd.append('-')
             return cmd
         sb = 'workspace-write' if is_work else 'read-only'
-        cmd = [exe_path, 'exec', '--json', '--sandbox', sb, '--skip-git-repo-check', '-C', str(workdir)]
+        cmd = [exe_path, 'exec', '--json', '--sandbox', sb, '--skip-git-repo-check', *CODEX_LEAN, '-C', str(workdir)]
         if img:
             cmd.extend(['-i', img])
         if mdl:
@@ -625,7 +654,7 @@ def build_remote_cli_command(provider, session_id=None, mode='read-only', model=
     raise ValueError(f'지원하지 않는 원격 CLI입니다: {provider}')
 
 
-def parse_stream_json_line(provider, raw_line):
+def parse_stream_json_line(provider, raw_line, *, on_event=None):
     """Parse one JSONL line from codex/claude/agy. Returns (session_id, text_piece, status_note)."""
     s = (raw_line or '').strip()
     if not s:
@@ -638,6 +667,8 @@ def parse_stream_json_line(provider, raw_line):
         return None, s + '\n', ''
     if not isinstance(obj, dict):
         return None, '', ''
+    if on_event is not None:
+        on_event(obj)
 
     sid = (
         obj.get('session_id')
@@ -724,6 +755,51 @@ def parse_stream_json_line(provider, raw_line):
     return sid, '', ''
 
 
+USAGE_FIELDS = (
+    'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
+    'reasoning_tokens', 'cost_usd',
+)
+CLI_QUOTA_ERROR = re.compile(
+    r'RESOURCE_EXHAUSTED|\bquota (?:reached|exceeded|exhausted)\b|'
+    r'\busage limit\b|\brate[ _-]limit(?:ed|[ _-]error)?\b|'
+    r'\bhit (?:your |the )?limit\b|\btoo many requests\b|\b429\b', re.I,
+)
+
+
+def parse_cli_usage(provider, event):
+    """Return normalized usage from a terminal event, omitting unavailable fields."""
+    if provider == 'codex' and event.get('type') == 'turn.completed':
+        result = event
+        read_key, write_key, reasoning_key = 'cached_input_tokens', 'cache_write_input_tokens', 'reasoning_output_tokens'
+    elif provider == 'claude' and event.get('type') == 'result':
+        result = event
+        read_key, write_key, reasoning_key = 'cache_read_input_tokens', 'cache_creation_input_tokens', None
+    elif provider == 'agy' and event.get('event') == 'result' and isinstance(event.get('result'), dict):
+        result = event['result']
+        read_key, write_key, reasoning_key = 'cache_read_tokens', None, 'thinking_tokens'
+    else:
+        return {}
+
+    raw = result.get('usage')
+    raw = raw if isinstance(raw, dict) else {}
+    keys = ('input_tokens', 'output_tokens', read_key, write_key, reasoning_key)
+    usage = {}
+    for name, key in zip(USAGE_FIELDS, keys):
+        value = raw.get(key)
+        if type(value) is int and 0 <= value < 2**63:
+            usage[name] = value
+    if provider == 'claude':
+        # Claude reports uncached input separately from cache reads and writes.
+        if 'input_tokens' in usage:
+            usage['input_tokens'] += usage.get('cache_read_tokens', 0) + usage.get('cache_write_tokens', 0)
+            if usage['input_tokens'] >= 2**63:
+                del usage['input_tokens']
+        cost = result.get('total_cost_usd')
+        if type(cost) in (int, float) and 0 <= cost <= 1e308:
+            usage['cost_usd'] = cost
+    return usage
+
+
 class FloatChatEngine:
     """SQLite-backed multi-AI chat room with persistent sessions, per-agent models, direct streaming, and SSH."""
 
@@ -735,6 +811,7 @@ class FloatChatEngine:
         self._ssh_runner = ssh_runner
         self._lock = threading.RLock()
         self._active_procs = {}       # msg_id -> subprocess.Popen
+        self._cli_stop_events = {}   # msg_id -> threading.Event
         self._active_aily_jobs = {}   # msg_id -> {'job_id': str, 'backend': 'local'|'mac'}
         self._session_locks = {}      # session_key -> threading.Lock (one writer per CLI session)
         self.init_db()
@@ -792,6 +869,23 @@ class FloatChatEngine:
                 status TEXT NOT NULL DEFAULT 'pending',
                 created REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS usage_log(
+                id INTEGER PRIMARY KEY,
+                created REAL NOT NULL,
+                room_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                requested_by TEXT,
+                elapsed REAL NOT NULL,
+                status TEXT NOT NULL,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                cost_usd REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_fc_usage_room_time ON usage_log(room_id, created);
             ''')
             row = c.execute('SELECT id FROM rooms LIMIT 1').fetchone()
             if not row:
@@ -801,6 +895,33 @@ class FloatChatEngine:
                     'INSERT INTO rooms(id, name, workdir, created, updated) VALUES(?,?,?,?,?)',
                     ('main', '멀티 AI 플로팅 톡방', wd, now, now),
                 )
+
+    def _record_cli_usage(self, room_id, msg_id, provider, requested_by, started, res):
+        usage = res.get('usage', {})
+        with self._db() as c:
+            c.execute('''
+                INSERT INTO usage_log(
+                    created, room_id, message_id, provider, requested_by, elapsed, status,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (started, room_id, msg_id, provider, requested_by, res['elapsed'], res['status'],
+                  *(usage.get(key) for key in USAGE_FIELDS)))
+
+    def usage_summary(self, room_id, days, *, today=None):
+        today = today or datetime.date.today()
+        start = datetime.datetime.combine(today - datetime.timedelta(days=days - 1), datetime.time.min)
+        end = datetime.datetime.combine(today + datetime.timedelta(days=1), datetime.time.min)
+        with self._db() as c:
+            rows = c.execute('''
+                SELECT provider, COUNT(*) AS runs, SUM(elapsed) AS elapsed,
+                       SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+                       SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
+                       SUM(cost_usd) AS cost_usd,
+                       SUM(status = 'failed') AS failures, SUM(status = 'limited') AS limits,
+                       SUM(status = 'stopped') AS stops
+                FROM usage_log WHERE room_id=? AND created>=? AND created<? GROUP BY provider
+            ''', (room_id, start.timestamp(), end.timestamp()))
+            return {row['provider']: dict(row) for row in rows}
 
     def get_rooms(self):
         with self._db() as c:
@@ -1014,9 +1135,22 @@ class FloatChatEngine:
         with self._lock:
             proc = self._active_procs.get(msg_id)
             aily_job = self._active_aily_jobs.get(msg_id)
-        if proc is not None and proc.poll() is None:
+            proc_running = proc is not None and proc.poll() is None
+            stop_event = self._cli_stop_events.get(msg_id)
+            if stop_event is not None:
+                stop_event.set()
+                cancelled = True
+        if proc_running:
             try:
-                proc.terminate()
+                if os.name == 'nt':
+                    try:
+                        tree = subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True, timeout=10)
+                        if tree.returncode == 0:
+                            return True
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                if proc.poll() is None:
+                    proc.terminate()
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
@@ -1047,6 +1181,23 @@ class FloatChatEngine:
                 return resp.status == 200
         except (urllib.error.URLError, OSError):
             return False
+
+    def save_handoff_skill(self, provider, task, result):
+        """Store a finished hand-off from AILY as an unverified Skill so AILY can reuse it next time."""
+        key = _read_aily_key()
+        if not key:
+            return {'saved': False, 'error': 'api.key를 찾을 수 없습니다.'}
+        payload = {'provider': provider, 'task': redact(task.replace(AILY_GUARD, '').strip()), 'result': redact(result)}
+        req = urllib.request.Request(
+            f'{AILY_LOCAL_API}/api/v1/aily/handoff_skill',
+            data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
+        )
+        try:
+            with _OPENER.open(req, timeout=10) as resp:
+                return json.loads(resp.read().decode('utf-8', errors='replace'))
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            return {'saved': False, 'error': str(exc)[:200]}
 
     def remember_to_aily(self, content, *, space='hq', source='float_chat:main', confirmed=False):
         if confirmed is not True or not 0 < len(content.strip()) <= 500:
@@ -1082,36 +1233,54 @@ class FloatChatEngine:
             return {'ok': False, 'error': f'AILY 백엔드(8765) 연결 실패: {exc}'}
 
     # --- Direct external CLI execution (local or over SSH) ---
-    def run_cli_direct(self, room_id, msg_id, provider, *args, **kwargs):
+    def run_cli_direct(self, room_id, msg_id, provider, *args, requested_by=None, **kwargs):
         """Serialize calls per CLI session (avoids codex 'already has an active writer'),
         auto-recover from session conflicts with a fresh session, and humanize quota errors."""
         ssh_host = kwargs.get('ssh_host')
         session_key = f'{provider}@{ssh_host}' if ssh_host else provider
+        stop_event = threading.Event()
         with self._lock:
             lk = self._session_locks.setdefault(session_key, threading.Lock())
+            self._cli_stop_events[msg_id] = stop_event
         on_status = kwargs.get('on_status')
         if not lk.acquire(blocking=False):
             if on_status:
                 on_status(f'같은 {PROVIDER_LABELS.get(provider, provider)} 세션의 앞 작업이 끝나길 기다리는 중...')
             lk.acquire()
         try:
-            res = self._run_cli_direct_once(room_id, msg_id, provider, *args, **kwargs)
-            out = res.get('output') or ''
-            if res.get('status') != 'done' and re.search(r'active writer|thread-store conflict|thread/resume failed', out):
+            for attempt in range(2):
+                if stop_event.is_set():
+                    return {'provider': provider, 'status': 'stopped', 'output': '[사용자 중지]', 'elapsed': 0.0}
+                started = time.time()
+                res = self._run_cli_direct_once(room_id, msg_id, provider, *args, stop_event=stop_event, **kwargs)
+                out = res['output']
+                if stop_event.is_set():
+                    res['status'] = 'stopped'
+                    res['output'] = f'{out}\n\n[사용자 중지]'
+                elif res['status'] == 'failed' and CLI_QUOTA_ERROR.search(out):
+                    res['status'] = 'limited'
+                    m = re.search(r'Resets in\s+([0-9hms]+)', out)
+                    when = f' (재설정까지 {m.group(1)})' if m else ''
+                    res['output'] = (
+                        f'[사용량 한도 도달]{when} {PROVIDER_LABELS.get(provider, provider)} 사용량 한도에 도달했습니다.\n\n'
+                        f'--- 원문 ---\n{out[:600]}'
+                    )
+                if provider in CLI_PROVIDERS:
+                    try:
+                        self._record_cli_usage(room_id, msg_id, provider, requested_by, started, res)
+                    except sqlite3.Error:
+                        logging.getLogger(__name__).exception('CLI 사용량 기록 실패')
+                        res['output'] += '\n\n[사용량 기록 실패]'
+                if attempt or not kwargs.get('use_session', True) or res['status'] != 'failed' or not re.search(
+                    r'active writer|thread-store conflict|thread/resume failed', out
+                ):
+                    return res
                 self.set_session_id(room_id, session_key, '')
                 if on_status:
                     on_status('세션 충돌 감지 → 새 세션으로 자동 재시도')
-                res = self._run_cli_direct_once(room_id, msg_id, provider, *args, **kwargs)
-                out = res.get('output') or ''
-            if res.get('status') != 'done' and re.search(r'RESOURCE_EXHAUSTED|quota reached|usage limit|rate limit|429', out, re.I):
-                m = re.search(r'Resets in\s+([0-9hms]+)', out)
-                when = f' (재설정까지 {m.group(1)})' if m else ''
-                res['output'] = (
-                    f'[사용량 한도 도달]{when} {PROVIDER_LABELS.get(provider, provider)} 구독 사용량이 소진되었습니다. '
-                    f'다른 AI(@aily / @codex / @claude / @agy)로 이어서 진행하세요.\n\n--- 원문 ---\n{out[:600]}'
-                )
-            return res
         finally:
+            with self._lock:
+                self._cli_stop_events.pop(msg_id, None)
             lk.release()
 
     def _run_cli_direct_once(
@@ -1130,26 +1299,76 @@ class FloatChatEngine:
         image_path=None,
         on_chunk=None,
         on_status=None,
+        *,
+        stop_event,
     ):
         if provider not in CLI_PROVIDERS:
             return {'provider': provider, 'status': 'failed', 'output': f'지원하지 않는 CLI: {provider}', 'elapsed': 0.0}
 
         session_key = f'{provider}@{ssh_host}' if ssh_host else provider
-        existing_sid = self.get_session_id(room_id, session_key) if use_session else None
-        effective_prompt = user_prompt
-        if image_path and provider in ('agy', 'claude'):
-            effective_prompt = f'[첨부 스크린샷 이미지: {image_path}]\n위 이미지 파일을 직접 확인한 뒤 아래 요청에 답하세요.\n\n{user_prompt}'
-        full_input = self.build_context_text(
-            room_id,
-            provider,
-            effective_prompt,
-            include_history=include_history,
-            has_session=bool(existing_sid),
-            mode=mode,
-        )
+        existing_sid = None
         t0 = time.monotonic()
+        usage = {}
+        event_error = ''
+        terminal_failure = False
+
+        def observe_event(event):
+            nonlocal event_error, terminal_failure
+            usage.update(parse_cli_usage(provider, event))
+            etype = event.get('type')
+            if provider == 'codex' and etype in ('turn.failed', 'error'):
+                error = event.get('error') if etype == 'turn.failed' else event
+                if isinstance(error, dict):
+                    event_error = error.get('message') or event_error
+                terminal_failure |= etype == 'turn.failed'
+            elif provider == 'claude':
+                if etype == 'rate_limit_event':
+                    rate = event.get('rate_limit_info')
+                    if isinstance(rate, dict) and rate.get('status') == 'rejected':
+                        event_error = 'rate limit (rejected)'
+                elif etype == 'result':
+                    terminal_failure = event.get('is_error') is True or str(event.get('subtype', '')).startswith('error_')
+                    errors = event.get('errors')
+                    if terminal_failure and isinstance(errors, list):
+                        details = '\n'.join(error for error in errors if isinstance(error, str))
+                        if details:
+                            event_error = '\n'.join(filter(None, (event_error, details)))
+            elif provider == 'agy' and event.get('event') == 'result':
+                result = event.get('result')
+                if isinstance(result, dict) and result.get('status') not in (None, 'SUCCESS'):
+                    terminal_failure = True
+                    event_error = result.get('error') or result['status']
+
+        def finish(rc, sid, out, err=''):
+            failed = rc != 0 or terminal_failure
+            output = out
+            detail = redact(str(event_error))[:MAX_OUTPUT_CHARS] if failed else ''
+            if detail and detail not in output:
+                output = f'{output}\n\n{detail}' if output else detail
+            if err:
+                if not output:
+                    output = f'[오류 · rc={rc}]\n{err}'
+                elif failed and err not in output:
+                    output += f'\n\n[stderr · rc={rc}]\n{err}'
+            return {
+                'provider': provider,
+                'status': 'failed' if failed else 'done',
+                'returncode': rc,
+                'session_id': sid,
+                'output': output or f'[응답 없음 · rc={rc}]',
+                'elapsed': round(time.monotonic() - t0, 2),
+                'usage': usage,
+            }
 
         try:
+            existing_sid = self.get_session_id(room_id, session_key) if use_session else None
+            effective_prompt = user_prompt
+            if image_path and provider in ('agy', 'claude'):
+                effective_prompt = f'[첨부 스크린샷 이미지: {image_path}]\n위 이미지 파일을 직접 확인한 뒤 아래 요청에 답하세요.\n\n{user_prompt}'
+            full_input = self.build_context_text(
+                room_id, provider, effective_prompt, include_history=include_history,
+                has_session=bool(existing_sid), mode=mode,
+            )
             if ssh_host:
                 ssh_exe = find_cli_path('ssh')
                 if not ssh_exe and self._cli_runner is None:
@@ -1191,7 +1410,7 @@ class FloatChatEngine:
                 text_parts = []
                 final_override = None
                 for ln in raw_lines:
-                    sid, piece, note = parse_stream_json_line(provider, ln)
+                    sid, piece, note = parse_stream_json_line(provider, ln, on_event=observe_event)
                     if sid:
                         new_sid = sid
                     if note == 'RESULT_FINAL' and piece:
@@ -1203,14 +1422,7 @@ class FloatChatEngine:
                     self.set_session_id(room_id, session_key, new_sid)
                 if on_chunk and out:
                     on_chunk(out)
-                return {
-                    'provider': provider,
-                    'status': 'done' if rc == 0 else 'failed',
-                    'returncode': rc,
-                    'session_id': new_sid,
-                    'output': out or (f'[오류 · rc={rc}]\n{err}' if err else f'[응답 없음 · rc={rc}]'),
-                    'elapsed': round(time.monotonic() - t0, 2),
-                }
+                return finish(rc, new_sid, out, err)
 
             env, _ = subscription_safe_env()
             creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -1230,6 +1442,8 @@ class FloatChatEngine:
             )
             with self._lock:
                 self._active_procs[msg_id] = proc
+            if stop_event.is_set():
+                self.cancel_active(msg_id)
 
             def _feed_stdin():
                 try:
@@ -1283,7 +1497,7 @@ class FloatChatEngine:
             try:
                 if proc.stdout:
                     for raw_line in proc.stdout:
-                        sid, piece, note = parse_stream_json_line(provider, raw_line)
+                        sid, piece, note = parse_stream_json_line(provider, raw_line, on_event=observe_event)
                         if sid and sid != new_sid:
                             new_sid = sid
                             if use_session:
@@ -1310,38 +1524,12 @@ class FloatChatEngine:
             rc = proc.returncode
             err = redact(''.join(stderr_buf)[:MAX_OUTPUT_CHARS]).strip()
             out = redact((final_override if final_override is not None else ''.join(text_parts))[:MAX_OUTPUT_CHARS]).strip()
-            elapsed = round(time.monotonic() - t0, 2)
-
             if timed_out:
-                return {
-                    'provider': provider,
-                    'status': 'failed',
-                    'returncode': -1,
-                    'session_id': new_sid,
-                    'output': (out + '\n\n' if out else '') + f'[시간 초과] {CLI_TIMEOUT_SECONDS}초를 초과해 중단되었습니다.',
-                    'elapsed': elapsed,
-                }
-
-            display = out if out else (f'[오류 · rc={rc}]\n{err}' if err else f'[응답 없음 · rc={rc}]')
-            if rc != 0 and out and err:
-                display = f'{out}\n\n[stderr · rc={rc}]\n{err}'
-            return {
-                'provider': provider,
-                'status': 'done' if rc == 0 else 'failed',
-                'returncode': rc,
-                'session_id': new_sid,
-                'output': display,
-                'elapsed': elapsed,
-            }
+                out = (out + '\n\n' if out else '') + f'[시간 초과] {CLI_TIMEOUT_SECONDS}초를 초과해 중단되었습니다.'
+                rc = -1
+            return finish(rc, new_sid, out, err)
         except Exception as exc:
-            return {
-                'provider': provider,
-                'status': 'failed',
-                'returncode': -1,
-                'session_id': existing_sid,
-                'output': f'[실행 실패] {redact(str(exc))}',
-                'elapsed': round(time.monotonic() - t0, 2),
-            }
+            return finish(-1, existing_sid, f'[실행 실패] {redact(str(exc))}')
 
     # --- Direct SSH command execution (@ssh / @회사) ---
     def run_ssh_command(self, msg_id, host, remote_command, on_chunk=None):
@@ -1477,6 +1665,7 @@ class FloatChatEngine:
             'use_index': True,
             'use_skills': True,
             'allow_memory_write': user_requested,
+            'agents': agent_roles(),
         }
         local_req = urllib.request.Request(
             f'{base_local}/api/v1/aily/stream',

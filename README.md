@@ -52,6 +52,18 @@ AILY 본체는 Windows 전용입니다. Mac은 Windows AILY가 빌려 쓰는 보
 - **문서 폴더 추가하기**. 첫 화면 카드 또는 **문서 폴더 설정**에서 파일 탐색기의 주소 표시줄에 나온 전체 폴더 경로를 붙여 넣고 **저장**을 누릅니다. 파일 이름은 오른쪽 **파일 탐색**에서 검색합니다. 문서 본문까지 검색하려면 오른쪽 **증분 색인**을 누릅니다. 파일을 선택해 미리 본 뒤 “선택한 문서의 핵심 내용을 세 줄로 요약해 줘”라고 물어보세요.
 - **톡방 열기**. **AILY 톡방** 바로가기에서 AILY를 선택해 말을 걸 수 있습니다. 모델이 준비되는 동안 잠시 기다려 주세요.
 
+## 톡방으로 AI 나눠 쓰기
+
+유료 AI 사용량을 아끼기 위해 무료 로컬 모델인 AILY가 먼저 받고, 꼭 필요한 일만 톡방에서 각 AI 도구에 나눠 맡깁니다.
+
+- **웹 대화에서 톡방으로 넘기기**. 웹 대화에서 `@codex …`처럼 부르거나 "맡겨", "위임" 같은 요청을 하면 톡방으로 넘어가 처리됩니다.
+- **역할표로 맡길 AI 정하기**. `float_chat/agent_roles.md`에 `@이름: 잘하는 일` 형식으로 각 AI의 강점을 적습니다. AILY는 이 목록에 있고 PC에 설치된 AI에게만 일을 넘기며, 파일이 없으면 기본 역할을 씁니다. AI별 강점은 수시로 바뀌므로 사용자가 고쳐 쓰면 됩니다.
+- **범위를 좁혀 나눠 맡기기**. AILY가 일을 맡길 때는 AI마다 한 줄씩, 읽기 전용 조사나 초안처럼 범위를 좁혀 맡깁니다.
+- **미검증 Skill로 결과 다시 쓰기**. 맡긴 일의 결과는 "미검증 Skill"로 저장됩니다. 비슷한 요청이 오면 AILY가 이 결과를 먼저 참고해 다시 맡기는 일을 줄입니다.
+- **사용량 확인 (`📊` 버튼)**. `📊` 버튼에서 오늘과 최근 7일의 AI별 실행 횟수·걸린 시간·토큰·비용·실패/한도 초과 횟수를 볼 수 있습니다. 각 AI 말풍선에도 그 실행의 토큰이 표시됩니다. 값은 각 CLI가 알려 주는 것만 보이며, 알려 주지 않는 값은 비어 있습니다.
+- **하위 프로세스까지 중지**. 중지 버튼은 맡긴 AI의 하위 프로세스까지 함께 끕니다.
+- **Codex 도구 설명 줄이기**. 톡방에서 Codex를 부를 때는 다중 에이전트·앱 기능을 끄고 실행해 매번 다시 보내는 도구 설명을 줄입니다. 사용자의 Codex 전역 설정은 바꾸지 않습니다.
+
 ## 자주 묻는 문제
 
 - **Python이 없다고 나옵니다.** PowerShell에서 `winget install Python.Python.3.12`를 실행하세요. 설치가 끝나면 새 창에서 `install.cmd`를 다시 엽니다.
@@ -70,4 +82,4 @@ Mac 게이트웨이, SSH 터널, 환경변수, 고급 설치는 별도 설명서
 
 ## English summary
 
-AILY is a local-first AI workspace for Windows: a free model on your own PC answers first and hands bigger jobs to the AI CLIs you already use (Codex, Claude Code, Antigravity), asking you before anything irreversible. Run `install.cmd`, confirm the recommended model download, then open AILY or AILY 톡방. Python 3.12 or later is required. Conversations and document indexes are stored locally.
+AILY is a local-first AI workspace for Windows: a free model on your own PC answers first and hands bigger jobs to the AI CLIs you already use (Codex, Claude Code, Antigravity), asking you before anything irreversible. Run `install.cmd`, confirm the recommended model download, then open AILY or AILY 톡방. Python 3.12 or later is required. Conversations and document indexes are stored locally. Delegation requests from the web chat move to the floating chat, where AILY splits work into narrow tasks using `float_chat/agent_roles.md` and saves delegated results as unverified Skills for reuse to save paid AI usage. The `📊` button shows today's and 7-day per-AI usage stats, and stopping a run terminates delegated child processes as well.

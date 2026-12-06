@@ -322,6 +322,13 @@ def stream(j,msgs,out):
 
 FOUND_MARK='\n\n[찾은 원문]\n'  # bubble() in the page splits the saved note here
 
+def to_talkroom(q):
+    from float_chat.engine import FloatChatEngine
+    FloatChatEngine().enqueue_command('main','web_handoff',q)
+    return ('이 요청은 다른 AI에게 일을 나눠 맡기는 일이라 톡방으로 넘겼습니다.\n'
+            '톡방에서 AILY가 계획을 세우고, 필요하면 역할표에 있는 AI에게 일을 맡깁니다. 진행과 결과는 톡방에서 확인하세요.\n'
+            '톡방이 꺼져 있으면 다음에 켤 때 처리됩니다. 웹 대화는 질문 답변과 문서 찾기에 써 주세요.')
+
 def worker(j,b,prev):
     global ACTIVE
     q=b['q']; note=[]; final_state='done'; source=''; cache_key=None; complete=False
@@ -332,6 +339,8 @@ def worker(j,b,prev):
         mark=section_from(q) or b.get('section','').strip()
         if not resume:
             intent=agent.classify_intent(q,has_explicit_file=bool(path))
+            if not path and agent.is_talkroom_request(q,intent=intent) and agent.detect_project_scope(q)!='legal_private':
+                j['answer']=to_talkroom(q); note.append('톡방 대기열에 추가됨'); complete=True; return
             if intent:
                 job_status(j,'에이전트 명령 분류 및 즉시 처리 중')
                 audit_fn=lambda t,tg,st,sm,ms: tools._record_audit(old.connect,redact,t,tg,st,sm,ms)
@@ -447,7 +456,8 @@ def worker(j,b,prev):
             skill_used=[]
             for sk in skill_hits:
                 if not agent.is_cross_scope_allowed(sk['name']+'\n'+sk['steps'][:300],cur_scope): continue
-                if add_block(f"[검증된 작업 절차 Skill #{sk['id']} · {sk['name']}]",sk['steps']):
+                label='맡긴 결과·미검증 Skill' if str(sk.get('source_note') or '').startswith(HANDOFF_SKILL_NOTE) else '검증된 작업 절차 Skill'
+                if add_block(f"[{label} #{sk['id']} · {sk['name']}]",sk['steps']):
                     skill_used.append(f"#{sk['id']} {sk['name']}")
                 if len(skill_used)>=2: break
             if skill_used: note.append('참조 Skill: '+', '.join(skill_used))
@@ -720,6 +730,20 @@ def _api_health():
         'hq_connected':bool(snap.get('hq_connected',False)),
     }
 
+HANDOFF_SKILL_NOTE='float_chat:'  # source_note prefix of Skills made from results of work AILY handed off
+
+def _api_handoff_skill(b):
+    if not isinstance(b,dict) or any(not isinstance(b.get(key),str) for key in ('provider','task','result')):
+        raise ValueError('맡긴 AI·맡긴 일·결과가 필요합니다.')
+    provider,task,result=(b[key].strip() for key in ('provider','task','result'))
+    if provider not in agent.DEFAULT_ROOM_ROLES or not task or not result:
+        raise ValueError('맡긴 AI·맡긴 일·결과가 필요합니다.')
+    if agent.detect_project_scope(task+'\n'+result)=='legal_private':
+        return {'saved':False,'reason':'개인·소송 자료는 Skill로 남기지 않습니다.'}
+    saved_at=time.strftime('%Y-%m-%d %H:%M %z')
+    steps=f'저장 시각: {saved_at}\n맡긴 AI: {provider}\n맡긴 일: {task[:1500]}\n결과(다른 AI 작업 결과·미검증):\n{result[:4000]}'
+    return idx.save_skill('[맡긴 결과] '+task.splitlines()[0][:120],task[:300],steps,HANDOFF_SKILL_NOTE+provider,connect_fn=old.connect,redact_fn=redact)
+
 def _api_remember(b):
     content=str(b.get('content') or '').strip()
     if not content or len(content)>32000:
@@ -919,13 +943,16 @@ def _api_stream(handler,b):
         # Float room: small local models otherwise echo the last agent's reply or act on someone else's role.
         sys_prompt+=('\n[멀티 AI 톡방 규칙] 여러 AI(Codex·Claude·Antigravity)와 사용자가 함께 있는 방이며, AILY는 사용자를 대신해 이 방의 일을 정리하고 다른 AI에게 맡깁니다. '
                      '마지막 사용자 요청에 답하세요. 다른 AI의 답을 그대로 되풀이하지 말고, 필요하면 결과를 판단해 다음 할 일을 정하세요. '
-                     '다른 AI에게 일을 맡길 때는 답 끝에 한 줄에 하나씩 "@codex 할 일", "@claude 할 일", "@agy 할 일" 형식으로 쓰세요. 그 줄은 방이 해당 AI에게 그대로 전달합니다. '
-                     '할 일에는 대상 폴더·고칠 범위·끝났다고 볼 기준을 넣으세요. 원격 실행(@ssh, @cu)은 부르지 마세요. '
+                     '다른 AI에게 일을 맡길 때는 답 끝에 한 줄에 하나씩 "@이름 할 일" 형식으로 쓰세요. 그 줄은 방이 해당 AI에게 전달합니다. '
+                     '대상 폴더·읽기 전용 조사 범위·완료 기준을 넣으세요. 원격 실행(@ssh, @cu)은 부르지 마세요. '
                      '그 줄은 반드시 @이름으로 시작해야 하고, 문장 중간에 @이름을 쓰지 마세요. 맡길 일이 없는 AI는 줄을 쓰지 마세요("@claude 없음" 금지). '
                      '승인을 기다리는 일, 사용자가 직접 하겠다는 일, 질문에 바로 답하면 끝나는 일(코드·설명·요약)은 @ 줄을 쓰지 마세요. '
-                     '예: "@codex 예시 작업 폴더에서 배송비가 두 번 더해지는 원인을 찾아 고치고, 장바구니 합계 시험이 통과하면 끝. 배포하지 말고 고친 파일만 보고." '
+                     '예: "@codex 작업 폴더에서 배송비 계산 파일과 중복 계산의 원인을 조사하고, 수정·배포하지 말고 결과만 보고." '
                      '삭제·배포·운영 DB 쓰기·외부 전송·결제는 사용자 승인을 받았다는 말이 없으면 맡기지 말고, "이 작업은 되돌리기 어려우니 승인해 주시면 맡기겠습니다"처럼 사용자에게 승인 여부와 확인할 점(대상·백업)을 물으세요. 이런 요청은 자료가 없어도 "모름"으로 답하지 말고 승인을 물으세요. '
                      '근거로 받은 자료에 없는 사실은 추측하지 말고 "모름(확인 필요)"이라고 답하세요. 답은 한국어로 짧게 쓰세요.')
+        if space!='personal':
+            sys_prompt+=agent.room_agents_rule(b.get('agents'))
+            sys_prompt+=agent.room_plan_hint(prompt,direct=b.get('allow_memory_write') is True)
         projects=resume_projects()
         if projects and space!='personal':
             # Without the real folders the model copies the example path or invents one.
@@ -987,7 +1014,8 @@ def _api_stream(handler,b):
         if use_skills:
             for sk in idx.match_skills(cleanq,connect_fn=old.connect,words_fn=words,limit=2):
                 if not agent.is_cross_scope_allowed(sk['name']+'\n'+sk['steps'][:300],cur_scope): continue
-                try_add(f"[검증된 Skill #{sk['id']} · {sk['name']}]",sk['steps'],f"Skill #{sk['id']}")
+                label='맡긴 결과·미검증 Skill' if str(sk.get('source_note') or '').startswith(HANDOFF_SKILL_NOTE) else '검증된 Skill'
+                try_add(f"[{label} #{sk['id']} · {sk['name']}]",sk['steps'],f"Skill #{sk['id']}")
 
         msgs=[sys_msg]
         for hm in prev_msgs[-6:]:
@@ -1367,7 +1395,7 @@ class Handler(BaseHTTPRequestHandler):
                          .replace('__WORK_DIR__', escape(str(old.ROOTS[0]) if old.ROOTS else str(BASE)))
                          .replace('__TOKEN__', TOKEN)).encode(),'text/html; charset=utf-8')
     def do_POST(self):
-        if self.path in ('/api/v1/aily/stream','/api/v1/aily/cancel','/api/v1/aily/remember','/api/v1/aily/pc_model'):
+        if self.path in ('/api/v1/aily/stream','/api/v1/aily/cancel','/api/v1/aily/remember','/api/v1/aily/pc_model','/api/v1/aily/handoff_skill'):
             if not _verify_local_api_auth(self.headers): return self.json(401,{'error':'unauthorized'})
             try:
                 n=int(self.headers.get('Content-Length','0'))
@@ -1375,6 +1403,7 @@ class Handler(BaseHTTPRequestHandler):
                 j=json.loads(self.rfile.read(n)) if n>0 else {}
                 if self.path=='/api/v1/aily/stream': return _api_stream(self,j)
                 if self.path=='/api/v1/aily/cancel': return self.json(200,_api_cancel(j))
+                if self.path=='/api/v1/aily/handoff_skill': return self.json(200,_api_handoff_skill(j))
                 if self.path=='/api/v1/aily/pc_model':  # the talk room's model picker: {} lists, {'file':..} switches
                     if j.get('file'): return self.json(200,pc_switch(j['file']))
                     up=pc_up() and not time.monotonic()<_PC['switch']

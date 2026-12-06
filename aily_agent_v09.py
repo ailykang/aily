@@ -737,6 +737,60 @@ def _build_daily_briefing(q, *, day_offset, connect_fn, old_mod, orch_mod, redac
     return '\n'.join(sections)
 
 
+# The web chat cannot hand work to other AIs; these requests go to the talk room, where AILY writes @codex lines.
+_TALKROOM_ASK = re.compile(r'@(?:aily|codex|claude|agy)(?![a-z])|배당(?!금|률|주|소득)|위임|맡겨|맡기|맡길|누구\s*(?:한테|에게)|분담')
+_TALKROOM_NOT = re.compile(r'(?:맡기|위임하|배당하)지\s*(?:말|마|않)|위임장')
+
+
+def is_talkroom_request(q, *, intent=None):
+    q_cf = (q or '').casefold()
+    if _TALKROOM_NOT.search(q_cf):
+        return False
+    intent = intent or classify_intent(q)
+    if intent and intent.get('kind') == 'delegate_ai':
+        return intent.get('target') in DEFAULT_ROOM_ROLES
+    return bool(_TALKROOM_ASK.search(q_cf))
+
+
+DEFAULT_ROOM_ROLES = {
+    'codex': '코드·데이터·기존 폴더 조사와 구현',
+    'claude': '기획·비교 분석·교차 검증',
+    'agy': '화면·디자인 시안과 웹 조사',
+}
+
+
+def room_agents_rule(roles):
+    """Which AIs AILY may hand work to and what each is good at now (the room sends its roles file)."""
+    if not isinstance(roles, dict):
+        roles = DEFAULT_ROOM_ROLES  # an older room that does not send the list
+    roles = {str(k): str(v)[:200] for k, v in roles.items() if str(k) in DEFAULT_ROOM_ROLES}
+    if not roles:
+        return '\n[맡길 수 있는 AI] 없음. 이 환경에는 맡길 AI가 없으니 @ 줄을 쓰지 말고 AILY가 직접 답하세요.'
+    return ('\n[맡길 수 있는 AI] 이 목록에 있는 AI만 부르세요. 강점에 맞는 AI 하나를 고르세요.\n'
+            + '\n'.join(f'- @{k}: {v}' for k, v in roles.items()))
+
+
+def room_plan_hint(prompt, *, direct):
+    """Extra talk-room rule for the representative's own planning/hand-off asks (not relayed AI results)."""
+    if not direct or not is_talkroom_request(prompt):
+        return ''
+    # Without this the model answered such an ask with "모름" and wrote no @ lines (2026-12-06).
+    return ('\n[이번 요청] 사용자가 계획과 위임(누구에게 무엇을 맡길지)을 묻고 있습니다. 자료가 없다는 이유로 "모름"으로 끝내지 마세요. '
+            '① 요청을 할 일 단위로 나누고 ② 일마다 맡을 AI와 이유를 한 줄로 적고 '
+            '③ 모르는 사실은 조사할 일로 바꿔 답 끝에 [맡길 수 있는 AI] 목록의 AI에게 "@이름 …" 줄로 맡기세요. '
+            # It once invented three test files instead of handing the folder look-up to Codex (2026-12-06).
+            'AILY는 폴더·파일·사이트를 직접 볼 수 없습니다. 근거 자료에 없는 파일 이름·개수·내용을 지어내지 말고, 그런 조사는 맡기기만 하세요. '
+            '맡기는 줄은 줄 맨 앞에 따옴표·꾸밈 없이 "@codex 할 일"처럼 쓰세요. '
+            # It once asked Codex to read every file of a folder with thousands of files to find three tests.
+            '맡길 때 범위는 필요한 파일·폴더로 좁히세요(예: "D:\\work 폴더의 test_*.py만"). 폴더 전체·모든 파일을 읽게 하지 마세요. '
+            '맡기는 일은 읽기 전용 조사와 초안·시안 작성까지만이며, 각 줄에 "수정·배포하지 말고 결과만 보고"를 넣으세요. '
+            # The room exists to save paid AI usage: AILY does the cheap thinking, others get only what it cannot do.
+            '다른 AI의 사용량은 아껴야 합니다. 일 나누기·정리·요약·계획은 AILY가 직접 하고, 실제 폴더·코드 조사, 웹 수집, 시안 제작처럼 AILY가 못 하는 일만 맡기세요. '
+            '한 AI에게 맡길 일은 한 줄로 묶고, 같은 일을 두 AI에게 겹쳐 맡기지 마세요. '
+            # Results of earlier hand-offs are stored as Skills: reuse them before paying for the same work again.
+            '근거 자료에 [맡긴 결과·미검증 Skill]이 있으면 그 결과와 방법을 먼저 써서 AILY가 직접 답하고(언제 누가 한 미검증 결과인지 밝히기), 그것으로 모자란 부분만 맡기세요.')
+
+
 def classify_intent(q, *, has_explicit_file=False):
     """Rule-first natural language command classifier. Returns dict or None if general/ambiguous."""
     raw = (q or '').strip()

@@ -191,6 +191,14 @@ def main():
         result=wait_job(jid); assert partial and result['state']=='done',result; assert result['answer']=='첫 번째 두 번째 완료'; assert '참조 기억' in result['detail']; assert 'secret-example' not in result['detail']; assert len(app.analysis_rows())==1
         jm=result['metrics']; assert jm.get('load_seconds') is not None and jm.get('ttft_seconds') is not None and jm.get('generation_seconds') is not None and jm.get('completion_tokens') and jm.get('tokens_per_second')
         assert '계측:' in result['detail'] and 'tok/s' in result['detail']
+        # Exercise the real queue with a temporary room database.
+        from float_chat import engine as room_engine
+        request_text='@codex 가격 비교 방안과 누구한테 뭘 맡길지 계획해 주세요'
+        with patch.object(room_engine,'DEFAULT_DB',root/'room-test.sqlite3'):
+            tr=wait_job(ask(q=request_text,path='',section=''))
+            commands=room_engine.FloatChatEngine().pop_pending_commands('main')
+        assert tr['state']=='done' and '톡방으로 넘겼습니다' in tr['answer'], tr
+        assert [(cmd['kind'],cmd['payload']) for cmd in commands]==[('web_handoff',request_text)]
         st=app.remote('/aily/status'); assert st['launch_config']['threads']==2 and st['launch_config']['threads_batch']==2 and st['last_inference']['ttft_seconds'] is not None
         # Test Darwin metrics parsing (swap, per-thread CPU, thermal limits, unmeasured temperature).
         orig_os,orig_sub=g.os,g.subprocess
@@ -286,6 +294,12 @@ def main():
             q1=post_json('/index/search',{'q':'알파카게이트웨이 점검 포트'})
             q2=post_json('/index/search',{'q':'알파카게이트웨이 점검 포트'})
             assert not q1['cached'] and q2['cached'] and len(q1['hits'])==1 and 'super-secret-value' not in q1['hits'][0]['content']
+            # Backup copies with the same paragraph must not fill several search slots.
+            dup_dir=root/'dup_sample'; dup_dir.mkdir()
+            for n in ('인계.md','인계.bak-1.md'): (dup_dir/n).write_text('# 인계\n오리너구리배포 점검 순서\n',encoding='utf-8')
+            post_json('/index/sync',{'root':str(dup_dir)})
+            assert len(post_json('/index/search',{'q':'오리너구리배포 점검'})['hits'])==1
+            assert post_json('/index/remove',{'root':str(dup_dir)})['removed']
             sk=post_json('/skills/save',{'name':'게이트웨이 점검 절차','keywords':'알파카게이트웨이, 포트','steps':'1. 유휴 상태 확인\n2. 백업 생성\n3. 테스트 실행'})
             assert sk['saved'] and len(post_json('/skills',{})['rows'])==1
             res_idx=wait_job(ask(q='알파카게이트웨이 점검 포트와 절차를 알려줘',path='',section='',memory=True,index=True))
@@ -514,6 +528,20 @@ def main():
                 with urllib.request.urlopen(request,timeout=5) as response:
                     answer=response.read().decode('utf-8')
                 assert '"model": "python-rule"' in answer and expected in answer and excluded not in answer
+            # A finished hand-off from the room becomes an unverified Skill; legal material and unknown AIs do not.
+            def handoff_skill(body,headers=api_hdr):
+                req=urllib.request.Request(app.ORIGIN+'/api/v1/aily/handoff_skill',data=json.dumps(body).encode(),headers=headers)
+                try:
+                    with urllib.request.urlopen(req,timeout=5) as r: return json.load(r)
+                except urllib.error.HTTPError as e: return {'http':e.code}
+            hs=handoff_skill({'provider':'codex','task':'경쟁사 4곳 공개 상품 가격 비교','result':'의자 10종 가격표 작성 완료'})
+            sk_row=[s for s in app.idx.list_skills(connect_fn=app.old.connect) if s['id']==hs['id']][0]
+            assert hs['saved'] and sk_row['source_note']=='float_chat:codex' and sk_row['name'].startswith('[맡긴 결과]') and '미검증' in sk_row['steps'], sk_row
+            assert handoff_skill({},headers={})=={'http':401}
+            assert handoff_skill({'provider':'codex','task':'소송 판결문 추심금 정리','result':'정리함'})['saved'] is False
+            assert handoff_skill({'provider':'codex','task':'자료 분류','result':'가'*2500+'\n소송 판결문'})['saved'] is False
+            assert handoff_skill({'provider':'ssh','task':'a','result':'b'})=={'http':400}
+            app.idx.delete_skill(hs['id'],connect_fn=app.old.connect)
             # A room draft runs as a normal chat, only from shared records
             search=app.idx.search_index
             app.idx.search_index=lambda *a,**k:{'cached':False,'hits':[{'path':'D:/control/a.md','name':'a.md','heading':'배포','content':'배포했다. 검증은 미완료다.','line_start':1,'line_end':1}]}

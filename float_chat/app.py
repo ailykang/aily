@@ -8,6 +8,7 @@ Features:
 - Per-agent model selector & session manager (new / --last / custom session ID)
 - Local PC or configured SSH host execution + @ssh direct command
 """
+from datetime import date
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize
 from PySide6.QtGui import QAction, QColor, QFontMetrics, QGuiApplication, QTextOption, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -37,6 +39,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSizePolicy,
     QSystemTrayIcon,
+    QTableWidget,
+    QTableWidgetItem,
     QTextBrowser,
     QTextEdit,
     QVBoxLayout,
@@ -212,7 +216,7 @@ class DirectCliWorker(QThread):
     finished_reply = Signal(str, dict)   # msg_id, result
 
     def __init__(self, chat_engine, room_id, msg_id, provider, workdir, prompt,
-                 include_history, use_session, mode, model, ssh_host, remote_workdir, image_path=None):
+                 include_history, use_session, mode, model, ssh_host, remote_workdir, image_path=None, requested_by=None):
         super().__init__()
         self.chat_engine = chat_engine
         self.room_id = room_id
@@ -227,6 +231,7 @@ class DirectCliWorker(QThread):
         self.ssh_host = ssh_host
         self.remote_workdir = remote_workdir
         self.image_path = image_path
+        self.requested_by = requested_by
 
     def run(self):
         res = self.chat_engine.run_cli_direct(
@@ -242,6 +247,7 @@ class DirectCliWorker(QThread):
             ssh_host=self.ssh_host,
             remote_workdir=self.remote_workdir,
             image_path=self.image_path,
+            requested_by=self.requested_by,
             on_chunk=lambda txt: self.chunk_ready.emit(self.msg_id, txt),
             on_status=lambda note: self.status_note.emit(self.msg_id, note),
         )
@@ -329,6 +335,7 @@ class ComputerUseWorker(QThread):
                 mode='read-only',
                 model=self.model,
                 image_path=png_path,
+                requested_by='cu',
             )
             abort_reason = cu.check_emergency_stop(self.stop_event)
             if abort_reason:
@@ -465,6 +472,15 @@ class BubbleText(QTextBrowser):
             self.setFixedHeight(h)
 
 
+def usage_token_suffix(usage):
+    counts = (usage.get('input_tokens'), usage.get('output_tokens'))
+    if None in counts:
+        return ''
+    total = sum(counts)
+    text = f'{total / 1000:.1f}k' if total >= 1000 else str(total)
+    return f' · {text} 토큰'
+
+
 class MessageBubble(QFrame):
     cancel_requested = Signal(str)    # msg_id
     remember_requested = Signal(str)  # text
@@ -499,6 +515,7 @@ class MessageBubble(QFrame):
 
         t_str = time.strftime('%H:%M', time.localtime(ts or time.time()))
         self.meta_lbl = QLabel(t_str if not self._running else f'{t_str} · ⏱ 0s')
+        self.meta_lbl.setWordWrap(True)
         self.meta_lbl.setStyleSheet('color: #94a3b8; font-size: 11px; border: none;')
         top.addWidget(self.meta_lbl)
 
@@ -820,6 +837,7 @@ class FloatingChatWindow(QMainWindow):
         self._workers = {}          # msg_id -> QThread
         self._relay_counts = {}     # msg_id -> current relay depth
         self._relay_return_to = {}  # ssh msg_id -> caller provider (auto-return SSH output!)
+        self._aily_tasks = {}       # CLI msg_id -> task AILY handed off (its result becomes a Skill)
         self._relay_stopped = False
         self._seen_msg_ids = set()
         self._attached_image = None
@@ -901,6 +919,12 @@ class FloatingChatWindow(QMainWindow):
         restart_btn.setToolTip('톡방 재시작 (수정된 코드 즉시 반영)')
         restart_btn.clicked.connect(self._restart_app)
         row1.addWidget(restart_btn)
+
+        usage_btn = QPushButton('📊')
+        usage_btn.setToolTip('AI별 사용량 보기')
+        usage_btn.setAccessibleName('AI별 사용량 보기')
+        usage_btn.clicked.connect(self._open_usage_dialog)
+        row1.addWidget(usage_btn)
 
         mobile_btn = QPushButton('📱')
         mobile_btn.setToolTip('모바일 웹 서버의 로컬 접속 주소 보기')
@@ -1166,6 +1190,49 @@ class FloatingChatWindow(QMainWindow):
         if dlg.exec() == QDialog.Accepted:
             self._refresh_provider_badges()
 
+    def _open_usage_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('AI별 사용량')
+        dialog.setStyleSheet(DARK_QSS + '''
+            QTableWidget { background: #111827; color: #e2e8f0; gridline-color: #334155; }
+            QHeaderView::section { background: #1e293b; color: #e2e8f0; padding: 5px; border: none; }
+        ''')
+        dialog.resize(890, 325)
+        layout = QVBoxLayout(dialog)
+        headers = ('기간', 'AI', '실행', '총 시간', '입력 토큰', '출력 토큰', '캐시 읽기', '캐시 쓰기',
+                   '비용(USD)', '실패', '한도 초과', '중지')
+        table = QTableWidget(2 * len(eng.CLI_PROVIDERS), len(headers), dialog)
+        table.setHorizontalHeaderLabels(headers)
+        table.verticalHeader().hide()
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.horizontalHeader().setStretchLastSection(True)
+        today = date.today()
+        for group, (label, days) in enumerate((('오늘', 1), ('최근 7일', 7))):
+            summary = self.engine.usage_summary(self.room_id, days, today=today)
+            for index, provider in enumerate(eng.CLI_PROVIDERS):
+                stats = summary.get(provider, {})
+                elapsed = stats.get('elapsed', 0)
+                minutes, seconds = divmod(elapsed, 60)
+                hours, minutes = divmod(int(minutes), 60)
+                duration = f'{hours}시간 {minutes}분 {seconds:.1f}초' if hours else f'{minutes}분 {seconds:.1f}초'
+                token_values = [stats.get(key) for key in eng.USAGE_FIELDS[:4]]
+                cost = stats.get('cost_usd')
+                values = [label, eng.PROVIDER_LABELS[provider], str(stats.get('runs', 0)), duration,
+                          *(f'{n:,}' if n is not None else '—' for n in token_values),
+                          f'${cost:,.6f}' if cost is not None else '—',
+                          *(str(stats.get(key, 0)) for key in ('failures', 'limits', 'stops'))]
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if column >= 2:
+                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    table.setItem(group * len(eng.CLI_PROVIDERS) + index, column, item)
+        table.resizeColumnsToContents()
+        layout.addWidget(table)
+        note = QLabel('현재 톡방의 로컬 날짜 기준입니다. 토큰·비용은 보고된 값만 합산하며, —는 미보고입니다.')
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        dialog.exec()
+
     def _open_sessions_dialog(self):
         ssh_host = self.target_cb.currentData() or None
         dlg = SessionManagerDialog(self.engine, self.room_id, ssh_host=ssh_host, parent=self)
@@ -1278,6 +1345,9 @@ class FloatingChatWindow(QMainWindow):
             msg['id'], msg['sender'], msg['content'],
             ts=msg.get('created'), status=msg.get('status', 'done'), subtitle=subtitle,
         )
+        suffix = usage_token_suffix((msg.get('meta') or {}).get('usage') or {})
+        if suffix:
+            bubble.meta_lbl.setText(bubble.meta_lbl.text() + suffix)
         bubble.cancel_requested.connect(self._cancel_msg)
         bubble.remember_requested.connect(self._open_remember_dialog)
         bubble.setMaximumWidth(self._bubble_max_width())
@@ -1313,6 +1383,8 @@ class FloatingChatWindow(QMainWindow):
             payload = cmd.get('payload') or ''
             if kind == 'send' and payload.strip():
                 self._send_text(payload.strip(), from_mobile=True)
+            elif kind == 'web_handoff' and payload.strip():
+                self._send_text(payload.strip(), from_web=True)
             elif kind == 'stop_all':
                 self._stop_all()
             elif kind == 'checkin':
@@ -1496,17 +1568,21 @@ class FloatingChatWindow(QMainWindow):
         self.input_box.clear()
         self._send_text(raw, attached=attached, from_mobile=False)
 
-    def _send_text(self, raw, attached=None, from_mobile=False):
+    def _send_text(self, raw, attached=None, from_mobile=False, from_web=False):
         self._relay_stopped = False
-        targets, cleaned = eng.parse_mentions(raw, default_target='codex' if attached else 'aily')
-        prefix = '📱 ' if from_mobile else ''
+        if from_web:
+            targets, cleaned = ['aily'], raw
+        else:
+            targets, cleaned = eng.parse_mentions(raw, default_target='codex' if attached else 'aily')
+        prefix = '[웹] ' if from_web else ('📱 ' if from_mobile else '')
         display_raw = f'{prefix}{raw}\n[📎 {Path(attached).name}]' if attached else f'{prefix}{raw}'
         user_msg = self.engine.add_message(self.room_id, 'user', 'user', display_raw)
         self._append_bubble_widget(user_msg)
         self._scroll_bottom(force=True)
 
         for target in targets:
-            self._dispatch_target(target, cleaned, relay_depth=0, image_path=attached)
+            self._dispatch_target(target, cleaned, relay_depth=0, image_path=attached,
+                                  requested_by=None if from_mobile else 'user')
 
     def _open_remember_dialog(self, _text):
         cur_space = self.space_cb.currentData() or 'auto'
@@ -1514,14 +1590,17 @@ class FloatingChatWindow(QMainWindow):
         dlg = RememberDialog(self.engine, self.room_id, default_space=default_sp, parent=self)
         dlg.exec()
 
-    def _dispatch_target(self, target, prompt, relay_depth=0, return_to=None, image_path=None):
-        include_history = self.ctx_chk.isChecked()
-        use_session = self.session_chk.isChecked()
-        mode = self.mode_cb.currentData() or 'work'
+    def _dispatch_target(self, target, prompt, relay_depth=0, return_to=None, image_path=None, from_aily=False,
+                         requested_by=None):
+        include_history = self.ctx_chk.isChecked() and not from_aily
+        use_session = self.session_chk.isChecked() and not from_aily
+        mode = 'read-only' if from_aily else (self.mode_cb.currentData() or 'work')
         space = self.space_cb.currentData() or 'auto'
         ssh_host = self.target_cb.currentData() or None
         models = self.engine.get_agent_models(self.room_id)
 
+        if from_aily and space == 'personal':
+            return
         if relay_depth and target in ('ssh', 'cu') and mode != 'work':
             self._append_bubble_widget(self.engine.add_message(
                 self.room_id, 'system', 'system',
@@ -1599,11 +1678,13 @@ class FloatingChatWindow(QMainWindow):
                 f'{eng.PROVIDER_LABELS[target]} 실행 중...', status='running',
             )
             self._relay_counts[placeholder['id']] = relay_depth
+            if from_aily and space != 'personal':
+                self._aily_tasks[placeholder['id']] = prompt
             self._append_bubble_widget(placeholder, subtitle=sub)
             worker = DirectCliWorker(
                 self.engine, self.room_id, placeholder['id'], target,
                 self.workdir, prompt, include_history, use_session,
-                mode, mdl, ssh_host, None, image_path=image_path,
+                mode, mdl, ssh_host, None, image_path=image_path, requested_by=requested_by,
             )
             worker.chunk_ready.connect(self._on_chunk)
             worker.status_note.connect(self._on_status_note)
@@ -1630,18 +1711,26 @@ class FloatingChatWindow(QMainWindow):
         sender = res.get('provider', 'system')
         sid = res.get('session_id')
 
-        self.engine.update_message(msg_id, content=out, status=status, meta={'session_id': sid, 'elapsed': elapsed})
+        usage = res.get('usage') or {}
+        meta = {'session_id': sid, 'elapsed': elapsed}
+        if usage:
+            meta['usage'] = usage
+        self.engine.update_message(msg_id, content=out, status=status, meta=meta)
         bubble = self._bubbles.get(msg_id)
         if bubble:
             t_str = time.strftime('%H:%M')
             sid_tag = f' · 세션 {sid[:8]}' if sid else ''
             be = res.get('backend')
             be_tag = ' · v0.9.1' if be == 'v0.9.1' else (' · 직결폴백' if be == 'mac_fallback' else '')
-            bubble.set_text(out, f'{t_str} · {elapsed}s{sid_tag}{be_tag}', finished=True)
+            bubble.set_text(out, f'{t_str}{usage_token_suffix(usage)} · {elapsed}s{sid_tag}{be_tag}', finished=True)
             self._scroll_bottom()
         if elapsed and float(elapsed) >= 15.0 and self.tray.isVisible():
             who = eng.PROVIDER_LABELS.get(sender, sender)
             self.tray.showMessage(f'✅ {who} 보고 도착 ({elapsed}s)', (out or '')[:120], QSystemTrayIcon.Information, 3500)
+
+        task = self._aily_tasks.pop(msg_id, None)
+        if task and status == 'done' and out.strip():
+            threading.Thread(target=self._save_handoff_skill, args=(sender, task, out), daemon=True).start()
 
         # Agent-to-agent meeting relay (including automatic SSH result return to caller!)
         depth = self._relay_counts.pop(msg_id, 0)
@@ -1662,11 +1751,20 @@ class FloatingChatWindow(QMainWindow):
                 f'- 출력 원문:\n{out[:4000]}\n\n'
                 f'위 원격 PC 출력 결과를 바탕으로 다음 단계를 이어서 진행하세요. 추가 원격 조회가 필요하면 마지막 줄에 "@ssh <명령>"으로 호출하세요.'
             )
-            self._dispatch_target(caller, reply_prompt, relay_depth=depth + 1)
+            self._dispatch_target(caller, reply_prompt, relay_depth=depth + 1, requested_by=sender)
             return
 
         if status == 'done' and self.relay_chk.isChecked() and not self._relay_stopped and depth < max_relays:
             handoffs = eng.extract_agent_handoffs(sender, out)
+            if sender == 'aily':
+                # AILY hands work only to AIs in the roles file that are installed here.
+                allowed = eng.agent_roles()
+                dropped = [t for t, _ in handoffs if t not in allowed]
+                handoffs = [h for h in handoffs if h[0] in allowed]
+                if dropped:
+                    self._append_bubble_widget(self.engine.add_message(
+                        self.room_id, 'system', 'system',
+                        '↪ 역할표(agent_roles.md)에 없거나 설치되지 않아 넘기지 않음: ' + ', '.join('@' + t for t in dropped)))
             for next_target, handoff_prompt in handoffs:
                 note_msg = self.engine.add_message(
                     self.room_id, 'system', 'system',
@@ -1678,7 +1776,16 @@ class FloatingChatWindow(QMainWindow):
                     handoff_prompt,
                     relay_depth=depth + 1,
                     return_to=sender if next_target == 'ssh' else None,
+                    from_aily=sender == 'aily',
+                    requested_by=sender,
                 )
+
+    def _save_handoff_skill(self, sender, task, out):
+        # Background thread: the 1.5 s poller shows the note, so no widget is touched here.
+        res = self.engine.save_handoff_skill(sender, task, out)
+        note = (f'📘 {eng.PROVIDER_LABELS.get(sender, sender)} 결과를 Skill #{res["id"]}로 저장(미검증). 비슷한 요청에 AILY가 먼저 참고합니다.'
+                if res.get('saved') else f'📘 Skill 저장 안 함: {res.get("reason") or res.get("error") or "알 수 없음"}')
+        self.engine.add_message(self.room_id, 'system', 'system', note)
 
     def _cleanup_worker(self, msg_id):
         w = self._workers.pop(msg_id, None)

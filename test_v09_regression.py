@@ -86,6 +86,20 @@ def main():
     assert app.choose('회사 PC에 상품 싱크 프로그램이 있는데 sample-shop에 상세들이 실종 상태입니다. 어떤 방향으로 수정해야할까요?', 'auto') == 'deep'
     assert app.choose('https://reference-shop.example에선 뜨는데 https://sample-shop.example에서만 안뜨는데 상점 플랫폼에서 어떻게 수정해야하는걸까요?', 'auto') == 'deep'
 
+    # Web chat hand-off requests that go to the talk room.
+    for q in ('1. 경쟁업체보다 상시로 가격을 조정하고 싶습니다. 해결방안과 위임방안을 우선 계획해주세요.',
+              '리뉴얼 시안을 짜고 싶은데 누구한테 뭘 맡길지 계획을 알려주세요', '@codex 테스트 돌려 줘', 'README 고치고 알아서 배당해 줘'):
+        assert agent.is_talkroom_request(q), q
+    for q in ('배당금 세금 계산해 줘', '코덱스에게 맡기지 말고 직접 답해', '위임장 양식 알려줘', 'DNS 점검 절차 알려줘',
+              'Gemini로 인계해 줘.', 'GPT에게 분석 요청해 줘.'):
+        assert not agent.is_talkroom_request(q), q
+
+    assert agent.room_agents_rule({'codex': '코드 조사', 'ssh': '원격'}).endswith('- @codex: 코드 조사')
+    assert '없음' in agent.room_agents_rule({}) and '- @agy:' in agent.room_agents_rule(None)
+    plan_q = '리뉴얼 시안을 짜고 싶은데 누구한테 뭘 맡길지 계획을 알려주세요'
+    assert all(k in agent.room_plan_hint(plan_q, direct=True) for k in ('@이름', '모름', '사용량은 아껴야', '맡긴 결과·미검증 Skill', '지어내지 말고', '범위는 필요한 파일'))
+    assert agent.room_plan_hint(plan_q, direct=False) == '' and agent.room_plan_hint('DNS 점검 절차 알려줘', direct=True) == ''
+
     # Natural language command routing checks.
     assert agent.classify_intent('Codex 통신해 줘.')['kind'] == 'delegate_ai'
     assert agent.classify_intent('Claude에게 넘겨 줘.') == {'kind': 'delegate_ai', 'target': 'claude', 'channel': 'cli'}
@@ -218,13 +232,15 @@ def main():
             assert 'ChatGPT' in r3['answer'] and '미연결' in r3['answer'] and '지능형 프로세서 통신 시스템' not in r3['answer']
             assert str(rules) in r3['answer'] and '가상 관제 공통 규칙' in r3['answer'] and '사전 승인 없이 실행하지 마세요' in r3['answer']
 
-            # Case 4 & 7: "codex 통신해주세요." -> External delegation + HQ rules + pending queue (never "이름을 입력해 주세요.").
+            # CLI hand-offs from the web chat go to the room queue.
             q4 = 'codex 통신해주세요.'
-            r4 = wait_job(app.start_job({'cid': cid, 'q': q4, 'mode': 'auto', 'context': 4096, 'threads': 2, 'output': 256}))
-            assert r4['state'] == 'done' and '이름을 입력해 주세요' not in r4['answer'], r4
-            assert 'codex' in r4['answer'].lower() and '승인 대기' in r4['answer'] and str(rules) in r4['answer']
-            runs = orch.list_runs(connect_fn=app.old.connect, limit=10)
-            assert any(run['provider'] == 'codex' and run['status'] == 'pending' and 'sample-shop.example' in run['packet'] for run in runs), runs
+            talk_sent = []
+            def send_to_room(q):
+                talk_sent.append(q)
+                return '톡방으로 넘겼습니다'
+            with patch.object(app, 'to_talkroom', send_to_room):
+                r4 = wait_job(app.start_job({'cid': cid, 'q': q4, 'mode': 'auto', 'context': 4096, 'threads': 2, 'output': 256}))
+            assert r4['state'] == 'done' and r4['answer'] == '톡방으로 넘겼습니다' and talk_sent == [q4], r4
 
             # Case 5: Self-awareness of learning and actual tools.
             q5 = '제가 당신을 다른 AI처럼 잘 다루려면 학습을 시켜야하죠?'
@@ -239,8 +255,9 @@ def main():
                     k: {'installed': False, 'authenticated': False, 'callable': False, 'available': False, 'usage': 'UNKNOWN', 'path': None}
                     for k in ('codex', 'claude', 'gemini')
                 }
-                r6 = wait_job(app.start_job({'cid': cid, 'q': 'Claude에게 넘겨 줘.', 'mode': 'auto', 'context': 4096, 'threads': 2, 'output': 256}))
-                assert r6['state'] == 'done' and '미설치 또는 미인증(미연결)' in r6['answer'] and '실행 완료' not in r6['answer'], r6
+                with patch.object(app, 'to_talkroom', send_to_room):
+                    r6 = wait_job(app.start_job({'cid': cid, 'q': 'Claude에게 넘겨 줘.', 'mode': 'auto', 'context': 4096, 'threads': 2, 'output': 256}))
+                assert r6['state'] == 'done' and talk_sent[-1] == 'Claude에게 넘겨 줘.' and '실행 완료' not in r6['answer'], r6
             finally:
                 orch.detect_providers = orig_detect
 

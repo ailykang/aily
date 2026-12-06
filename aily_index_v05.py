@@ -428,7 +428,7 @@ def search_index(query, *, connect_fn, words_fn, limit=6, root_filter='', must='
 
     with _db(connect_fn) as c:
         rev = _index_revision(c)
-        cache_key = hashlib.sha256(json.dumps(['rank3', rev, q.casefold(), limit, root_filter, must.casefold()], ensure_ascii=False).encode()).hexdigest()
+        cache_key = hashlib.sha256(json.dumps(['rank4', rev, q.casefold(), limit, root_filter, must.casefold()], ensure_ascii=False).encode()).hexdigest()
         cached = c.execute('SELECT payload FROM v05_retrieval_cache WHERE cache_key=? AND kind=?',
                            (cache_key, 'index_search')).fetchone()
         if cached:
@@ -445,8 +445,15 @@ def search_index(query, *, connect_fn, words_fn, limit=6, root_filter='', must='
     for sc, i in rank_relevant(q, [(Path(r['path']).name + ' ' + r['heading'], r['content']) for r in rows], must=must):
         scored.append((round(sc, 2), rows[i]))
     scored.sort(key=lambda x: (-x[0], x[1]['doc_type'] != 'rules', x[1]['path'], x[1]['line_start']))
-    hits = []
-    for sc, r in scored[:limit]:
+    hits, seen = [], set()
+    for sc, r in scored:
+        if len(hits) >= limit:
+            break
+        # Backup copies (.bak-*, .before-*) repeat the same paragraph; keep one so they don't crowd out other sources.
+        body = ' '.join(r['content'].split())
+        if body in seen:
+            continue
+        seen.add(body)
         hits.append({
             'id': r['id'],
             'path': r['path'],
