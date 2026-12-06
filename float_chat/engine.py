@@ -1070,6 +1070,31 @@ class FloatChatEngine:
             )
         return {'id': msg_id, 'content': new_content, 'status': new_status}
 
+    def automatic_report(self, room_id, interval_minutes, now=None, *, include_excerpt=True):
+        now = time.time() if now is None else now
+        with self._db() as c:
+            replies = c.execute(
+                """SELECT sender, status, content FROM messages
+                   WHERE room_id=? AND role='assistant' AND created>=? AND created<=?
+                   ORDER BY created DESC, rowid DESC""",
+                (room_id, now-interval_minutes*60, now),
+            ).fetchall()
+        replies = [r for r in replies if r['sender'] in PROVIDERS]
+        header = f"📋 [정기 보고 · {time.strftime('%H:%M', time.localtime(now))}]"
+        if not replies:
+            return f'{header} 최근 {interval_minutes}분 동안 새 AI 응답 요청이 없습니다.'
+        done = sum(r['status']=='done' for r in replies)
+        failed = sum(r['status']=='failed' for r in replies)
+        active = sum(r['status'] in ('running','streaming') for r in replies)
+        lines = [f'{header} 최근 {interval_minutes}분 요청 기준 · 응답 완료 {done}건 · 실패 {failed}건 · 진행 중 {active}건']
+        if include_excerpt:
+            for reply in replies:
+                if reply['status']=='done' and reply['sender'] in CLI_PROVIDERS and reply['content'].strip():
+                    excerpt = redact(reply['content'].strip().splitlines()[0])
+                    lines.append(f"최근 에이전트 보고 발췌 ({PROVIDER_LABELS[reply['sender']]}): {excerpt[:220]}")
+                    break
+        return '\n'.join(lines)
+
     def list_messages(self, room_id, limit=120, *, sender=None):
         query = 'SELECT * FROM messages WHERE room_id=?'
         args = (room_id,)

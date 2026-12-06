@@ -1085,7 +1085,7 @@ class FloatingChatWindow(QMainWindow):
         ar_idx = self.auto_report_cb.findData(saved_mins)
         self.auto_report_cb.setCurrentIndex(ar_idx if ar_idx >= 0 else 0)
         self.auto_report_cb.setMinimumWidth(112)
-        self.auto_report_cb.setToolTip('사용자가 말하지 않아도 정해진 주기마다 AI가 먼저 깨어나 진행 상황을 중간 보고합니다.')
+        self.auto_report_cb.setToolTip('기본 정기 보고는 지정한 주기로 톡방의 응답 기록을 집계합니다.')
         self.auto_report_cb.currentIndexChanged.connect(self._on_auto_report_changed)
         opt_row.addWidget(self.auto_report_cb)
         opt_row.addStretch(1)
@@ -1435,6 +1435,14 @@ class FloatingChatWindow(QMainWindow):
         driver = self.engine.get_setting(self.room_id, 'report_driver', 'aily')
         if driver not in eng.PROVIDERS:
             driver = 'aily'
+        if not manual and driver == 'aily':
+            mins = int(self.auto_report_cb.currentData() or 0)
+            if mins <= 0:
+                return
+            note = self.engine.automatic_report(
+                self.room_id, mins, include_excerpt=(self.space_cb.currentData() != 'personal'))
+            self._append_bubble_widget(self.engine.add_message(self.room_id, 'system', 'system', note))
+            return
         tag = '요청 중간 보고' if manual else '정기 자율 중간 보고'
         banner = self.engine.add_message(
             self.room_id, 'system', 'system',

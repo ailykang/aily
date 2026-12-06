@@ -15,6 +15,20 @@ import engine as eng
 
 
 class FloatChatEngineV2Tests(unittest.TestCase):
+    def test_automatic_report_uses_room_records(self):
+        self.assertIn('새 AI 응답 요청이 없습니다', self.engine.automatic_report(self.room_id, 30))
+        self.engine.add_message(self.room_id, 'aily', 'assistant', '[미확인]', status='done')
+        self.engine.add_message(self.room_id, 'codex', 'assistant', '표본 보고\n@claude 내부 호출', status='done')
+        self.engine.add_message(self.room_id, 'agy', 'assistant', '오류', status='failed')
+        self.engine.add_message(self.room_id, 'claude', 'assistant', '진행 중', status='running')
+        self.engine.add_message(self.room_id, 'system', 'system', '이전 정기 보고')
+        result = self.engine.automatic_report(self.room_id, 30)
+        self.assertIn('응답 완료 2건 · 실패 1건 · 진행 중 1건', result)
+        self.assertIn('표본 보고', result)
+        self.assertNotIn('[미확인]', result)
+        self.assertNotIn('@claude', result)
+        self.assertNotIn('표본 보고', self.engine.automatic_report(self.room_id, 30, include_excerpt=False))
+
     def test_meeting_board_and_end_markers(self):
         with tempfile.TemporaryDirectory() as project:
             base = Path(project)
