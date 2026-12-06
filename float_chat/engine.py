@@ -218,7 +218,7 @@ def parse_mentions(text, default_target='aily'):
         mapped = MENTION_ALIASES.get(tok.casefold())
         if mapped == 'all':
             for p in PROVIDERS:
-                if p != 'aily' and p not in targets:
+                if p not in targets:
                     targets.append(p)
         elif mapped and mapped not in targets:
             targets.append(mapped)

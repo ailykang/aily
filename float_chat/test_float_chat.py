@@ -82,7 +82,7 @@ class FloatChatEngineV2Tests(unittest.TestCase):
     def test_mentions_and_ssh_alias(self):
         self.assertEqual(eng.parse_mentions('@회사 hostname'), (['ssh'], 'hostname'))
         self.assertEqual(eng.parse_mentions('@ssh dir'), (['ssh'], 'dir'))
-        self.assertEqual(eng.parse_mentions('@all 점검'), (['codex', 'claude', 'agy'], '점검'))
+        self.assertEqual(eng.parse_mentions('@all 점검'), (['aily', 'codex', 'claude', 'agy'], '점검'))
         self.assertEqual(eng.parse_mentions('@aily 기억 목록'), (['aily'], '기억 목록'))
 
     def test_long_room_history_passes_latest_messages_in_order(self):
