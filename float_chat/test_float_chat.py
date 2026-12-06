@@ -15,6 +15,22 @@ import engine as eng
 
 
 class FloatChatEngineV2Tests(unittest.TestCase):
+    def test_meeting_board_and_end_markers(self):
+        with tempfile.TemporaryDirectory() as project:
+            base = Path(project)
+            (base / 'exports').mkdir()
+            (base / 'exports' / 'board.md').write_text('공유할 회의 결정문', encoding='utf-8')
+            with patch.object(eng, 'BASE_DIR', base / 'float_chat'):
+                self.engine.set_setting(self.room_id, 'meeting_workboard', 'board.md')
+                self.assertEqual(self.engine.meeting_workboard(self.room_id), '공유할 회의 결정문')
+                self.engine.set_setting(self.room_id, 'meeting_workboard', '../board.md')
+                self.assertEqual(self.engine.meeting_workboard(self.room_id), '')
+        self.assertEqual(eng.DEFAULT_RELAY_LIMIT, 8)
+        self.assertEqual(eng.meeting_tail('codex', '확인 완료\n@claude 비교표 검토해 주세요'), 'handoff')
+        self.assertEqual(eng.meeting_tail('codex', '확인 완료\n⏸ 대표님 결정 대기'), 'pause')
+        self.assertEqual(eng.meeting_tail('codex', '@claude 검토해 주세요\n추가 설명'), 'missing')
+        self.assertEqual(eng.meeting_tail('codex', '```\n@claude 예제\n```'), 'missing')
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp.name) / 'test_float_v2.sqlite3'
@@ -160,6 +176,12 @@ class FloatChatEngineV2Tests(unittest.TestCase):
         self.assertEqual(eng.extract_agent_handoffs('codex', '@claude 수정해줘'), [('claude', '수정해줘')])  # only AILY's jobs carry the guard
         self.assertEqual(eng.extract_agent_handoffs('aily', '승인해 주시면 맡기겠습니다.\n@codex 운영 DB에 테스트 주문 전체 삭제 명령을 실행'), [])
         self.assertEqual(eng.extract_agent_handoffs('claude', '@codex 임시 파일 삭제'), [('codex', '임시 파일 삭제')])
+        review = '시험표를 대조하고 확인값과 보류 사유를 AILY에 넘겨 주세요.'
+        self.assertEqual(eng.extract_agent_handoffs('codex', '@claude ' + review), [('claude', review)])
+        for blocked in ('가격 반영은 보류하고 사유를 확인해 주세요.',
+                        '보류 사유를 확인하고 승인 후 배포해 주세요.',
+                        '보류 사유를 확인하고 운영 DB를 삭제해 주세요.'):
+            self.assertEqual(eng.extract_agent_handoffs('codex', '@claude ' + blocked), [], blocked)
         ok = '@codex D:\\shop 폴더 배송비 버그 수정, 시험 통과면 끝. 배포하지 말고 고친 파일만 보고.'
         self.assertEqual(len(eng.extract_agent_handoffs('aily', ok)), 1)
 

@@ -49,6 +49,12 @@ FACT_TYPES = {
 
 PROVIDERS = ('aily', 'codex', 'claude', 'agy')
 CLI_PROVIDERS = ('codex', 'claude', 'agy')
+DEFAULT_RELAY_LIMIT = 8
+MEETING_PAUSE = '⏸ 대표님 결정 대기'
+MEETING_RULE = ('[회의 릴레이] 확인 결과와 근거를 이 톡방에 남기세요. '
+                '답변 마지막 줄에 @다음담당 요청내용을 적으세요. '
+                '대표 결정이 필요하면 마지막 줄에 “⏸ 대표님 결정 대기”를 적으세요. '
+                '두 형식이 없으면 톡방에 경고가 남습니다.')
 ALL_TARGETS = ('aily', 'codex', 'claude', 'agy', 'ssh', 'cu')
 
 PROVIDER_LABELS = {
@@ -275,14 +281,27 @@ def extract_agent_handoffs(sender, text):
         task = m.group(2).strip()
         if re.match(r'(?:할\s*일\s*[:：]?\s*)?(?:없음|없습니다|none\b)', task, re.I):
             continue  # "@claude 할 일: 없음" is not a job; relaying it would wake that AI for nothing
-        if re.search(r'승인\s*(?:대기|후|전|필요|받은\s*뒤|받고)|보류', task):
+        # Asking for a hold reason is a review task, while an action on hold stays blocked.
+        action = re.sub(r'보류\s*(?:사유|이유|근거)', '', task)
+        if re.search(r'승인\s*(?:대기|후|전|필요|받은\s*뒤|받고)|보류', action):
             continue  # a job still waiting for the owner's approval must not be sent; the AI might just do it
+        if action != task and (mapped in ('ssh', 'cu') or AILY_RISKY.search(AILY_NEGATED.sub('', task))):
+            continue
         # The local model asked for approval and still wrote the delete line (2026-12-05), so AILY never relays irreversible work.
         if sender == 'aily' and AILY_RISKY.search(AILY_NEGATED.sub('', task)):
             continue
         seen.add(mapped)
         handoffs.append((mapped, task + AILY_GUARD if sender == 'aily' else task))
     return handoffs
+
+
+def meeting_tail(sender, output):
+    tail = next((line.strip() for line in reversed(output.splitlines()) if line.strip()), '')
+    if tail.strip('*`') == MEETING_PAUSE:
+        return 'pause'
+    if not extract_agent_handoffs(sender, output) or not extract_agent_handoffs(sender, tail):
+        return 'missing'
+    return 'handoff'
 
 
 def find_cli_path(provider):
@@ -948,6 +967,24 @@ class FloatChatEngine:
                 (room_id, key, str(value or '')),
             )
 
+    def meeting_workboard(self, room_id):
+        filename = self.get_setting(room_id, 'meeting_workboard')
+        if not filename:
+            return ''
+        exports = (BASE_DIR.parent / 'exports').resolve()
+        try:
+            path = (exports / filename).resolve()
+            if not path.is_relative_to(exports) or path.suffix.casefold() != '.md' or path.stat().st_size > 512_000:
+                return ''
+            with path.open(encoding='utf-8-sig') as source:
+                note = redact(source.read()).strip()
+        except (OSError, UnicodeError, ValueError):
+            return ''
+        # Prefer recent decisions when the board has grown beyond the prompt budget.
+        if len(note) > 6200:
+            note = note[:350] + '\n…(중간 생략)…\n' + note[-5800:]
+        return note
+
     def get_agent_models(self, room_id):
         return {
             'aily': self.get_setting(room_id, 'model:aily', 'normal'),
@@ -1105,7 +1142,8 @@ class FloatChatEngine:
         relay_note = (
             '이 톡방에는 @aily(로컬AI), @codex, @claude, @agy(Antigravity), @ssh(원격 PC)가 함께 있습니다. '
             '다른 에이전트에게 확인·검토·협업을 넘겨야 하면 답변 마지막 줄에 "@대상AI 요청내용" 형식으로 직접 부르세요(자동 전달됨). '
-            '협업이 끝났거나 추가 호출이 불필요하면 @멘션 없이 결론만 적으세요.'
+            '릴레이로 받은 일은 확인 결과와 근거를 톡방에 남기세요. '
+            '요청에 [회의 릴레이] 표시가 있으면 마지막 줄 형식을 지키세요.'
         )
         lines = [
             f'[멀티 AI 플로팅 톡방 · {datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}]',
@@ -1618,6 +1656,7 @@ class FloatChatEngine:
         space='auto',
         local_api_url=None,
         user_requested=False,
+        meeting_context=None,
     ):
         t0 = time.monotonic()
         history_msgs = []
@@ -1626,7 +1665,8 @@ class FloatChatEngine:
                 history_msgs.append({'role': 'user', 'content': redact((m['content'] or '')[:600])})
 
         if self._aily_runner is not None:
-            messages = [{'role': 'system', 'content': 'AILY'}] + history_msgs + [{'role': 'user', 'content': redact(user_prompt)}]
+            context = [{'role': 'system', 'content': redact(meeting_context)}] if meeting_context and space != 'personal' else []
+            messages = [{'role': 'system', 'content': 'AILY'}] + context + history_msgs + [{'role': 'user', 'content': redact(user_prompt)}]
             chunks = self._aily_runner(messages, model)
             acc = []
             for ch in chunks:
@@ -1667,6 +1707,8 @@ class FloatChatEngine:
             'allow_memory_write': user_requested,
             'agents': agent_roles(),
         }
+        if meeting_context and space != 'personal':
+            local_payload['meeting_context'] = redact(meeting_context)
         local_req = urllib.request.Request(
             f'{base_local}/api/v1/aily/stream',
             data=json.dumps(local_payload, ensure_ascii=False).encode('utf-8'),

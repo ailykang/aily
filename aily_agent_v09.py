@@ -791,6 +791,29 @@ def room_plan_hint(prompt, *, direct):
             '근거 자료에 [맡긴 결과·미검증 Skill]이 있으면 그 결과와 방법을 먼저 써서 AILY가 직접 답하고(언제 누가 한 미검증 결과인지 밝히기), 그것으로 모자란 부분만 맡기세요.')
 
 
+_ROOM_PRICE_TOPIC = re.compile(r'가격|판매가|단가|경쟁가|최저가|프리미엄|베스툴')
+_ROOM_PRICE_VALUE = re.compile(r'\d[\d,.]*\s*(?:%|(?:(?:억|만|천)\s*)?원)|\d{1,3}(?:,\d{3})+')
+_ROOM_PRICE_STATUS = re.compile(
+    r'(?:실행|수집|반영|전파|자동\s*보고|배포|추적|등록).{0,12}(?:완료|정상|성공|끝났|됐|되었|했습니다|했어요|중입니다)|이상\s*없음'
+)
+
+
+def guard_room_price_answer(question, answer, records):
+    """Require a verbatim record for generated price figures and positive operating status."""
+    if not _ROOM_PRICE_TOPIC.search(question + '\n' + answer):
+        return answer
+
+    def normalize(line):
+        return re.sub(r'\s+', ' ', line.replace('**', '').strip().lstrip('-•> ').rstrip('.')).casefold()
+
+    evidence = {normalize(line) for record in records for line in record.splitlines()}
+    for line in answer.splitlines():
+        if (_ROOM_PRICE_VALUE.search(line) or _ROOM_PRICE_STATUS.search(line)) and normalize(line) not in evidence:
+            return ('[미확인] 확인 가능한 기록에서 가격·비율 또는 실행 상태의 근거를 찾지 못했습니다. '
+                    '원본 보고서나 실행 로그를 확인해야 합니다.')
+    return answer
+
+
 def classify_intent(q, *, has_explicit_file=False):
     """Rule-first natural language command classifier. Returns dict or None if general/ambiguous."""
     raw = (q or '').strip()

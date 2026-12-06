@@ -99,6 +99,14 @@ def main():
     plan_q = '리뉴얼 시안을 짜고 싶은데 누구한테 뭘 맡길지 계획을 알려주세요'
     assert all(k in agent.room_plan_hint(plan_q, direct=True) for k in ('@이름', '모름', '사용량은 아껴야', '맡긴 결과·미검증 Skill', '지어내지 말고', '범위는 필요한 파일'))
     assert agent.room_plan_hint(plan_q, direct=False) == '' and agent.room_plan_hint('DNS 점검 절차 알려줘', direct=True) == ''
+    price_question='경쟁사 가격 추적 진행 상황을 정리해 줘'
+    price_record='표본 의자 표시가 39,000원'
+    assert agent.guard_room_price_answer(price_question, f'- **{price_record}**', [price_record]) == f'- **{price_record}**'
+    for unsupported in ('표본 매장 4~8% 프리미엄 유지', '시범 모델 25만 원',
+                        '3몰 공통 가격 추적 스크립트 실행 완료', '다른 의자 표시가 39,000원'):
+        assert agent.guard_room_price_answer(price_question, unsupported, [price_record]).startswith('[미확인]')
+    plan='동일 모델부터 확인한 뒤 승인 절차를 설계하겠습니다.'
+    assert agent.guard_room_price_answer(price_question, plan, []) == plan
 
     # Natural language command routing checks.
     assert agent.classify_intent('Codex 통신해 줘.')['kind'] == 'delegate_ai'

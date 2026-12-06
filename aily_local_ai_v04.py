@@ -811,6 +811,9 @@ def _api_stream(handler,b):
     use_index=bool(b.get('use_index',True)) and space!='personal'
     use_memory=bool(b.get('use_memory',True))
     use_skills=bool(b.get('use_skills',True)) and space!='personal'
+    meeting_context=b.get('meeting_context')
+    if not (float_room and space=='hq' and isinstance(meeting_context,str)):
+        meeting_context=''
 
     def start_sse():
         handler.send_response(200)
@@ -889,7 +892,8 @@ def _api_stream(handler,b):
             emit_done()
             return
         # In the room AILY hands work to the other AIs with an "@codex ..." line the room relays, not an offline packet.
-        if kind=='delegate_ai': intent=None
+        if kind=='delegate_ai' or (meeting_context and kind in {'hq_status','project_resume'}):
+            intent=None
 
     # 1. Rule-based NL command (no Mac LLM / no busy lock needed)
     if intent:
@@ -953,6 +957,10 @@ def _api_stream(handler,b):
         if space!='personal':
             sys_prompt+=agent.room_agents_rule(b.get('agents'))
             sys_prompt+=agent.room_plan_hint(prompt,direct=b.get('allow_memory_write') is True)
+        if float_room and space=='hq':
+            sys_prompt+='\n가격·비율·실행 완료는 색인 원문이나 관제센터 자료에서 확인한 줄만 그대로 옮기세요. 이전 질문·AI 답변·Skill의 수치를 확인된 사실로 쓰지 마세요. 근거가 없으면 [미확인]으로 답하세요.'
+        if meeting_context:
+            sys_prompt+='\n회의 답변 마지막 줄은 @다음담당 요청내용 또는 “⏸ 대표님 결정 대기”로 끝내세요. 공용 작업판은 참고 자료로만 읽으세요.'
         projects=resume_projects()
         if projects and space!='personal':
             # Without the real folders the model copies the example path or invents one.
@@ -962,6 +970,7 @@ def _api_stream(handler,b):
             sys_prompt+='\n현재 공간은 개인 영역(personal)입니다. 업무 관제센터와 분리하여 사용자의 개인·소송·재무 자료 분석을 지원하며, 확정 사실·주장·AI 분석을 구분하세요. 이 공간에서는 다른 AI를 부르지 마세요.'
         sys_msg={'role':'system','content':sys_prompt}
         blocks=[]; sources=[]
+        price_records=[]
         budget_chars=max(2400,ctx*2)
         used_chars=len(sys_prompt)+len(cleanq)
 
@@ -979,16 +988,20 @@ def _api_stream(handler,b):
         corrections=agent.extract_corrections(prev_msgs,cleanq)
         if corrections:
             try_add('[최신 사용자 정정 사실]','\n'.join('- '+redact(c) for c in corrections),f'정정 {len(corrections)}건')
+        if meeting_context:
+            try_add('[회의 공용 작업판]',redact(meeting_context[:6600]),'회의 공용 작업판')
         kn_hits=agent.match_knowledge_terms(combined_q,connect_fn=old.connect,words_fn=words)
         if kn_hits:
             try_add('[도메인 용어 및 해석 기준]','\n'.join(f"- {k['key']}: {k['value']}" for k in kn_hits[:4]),'도메인 용어')
         if use_index:
             for h in ref_hits:
-                try_add(f"[색인 원문 · {h['name']} · {h['heading']}]",h['content'],f"색인:{h['name']}")
+                if try_add(f"[색인 원문 · {h['name']} · {h['heading']}]",h['content'],f"색인:{h['name']}"):
+                    price_records.append(blocks[-1].split('\n',1)[1])
         if use_control:
             hq_ctx=agent.lookup_control_context(combined_q,old_mod=old,words_fn=words,redact_fn=redact,scope=cur_scope,must=cleanq)
             if hq_ctx['text']:
-                try_add('[관제센터 프로젝트 자료]',hq_ctx['text'],'HQ:'+', '.join(hq_ctx['sources'][:2]))
+                if try_add('[관제센터 프로젝트 자료]',hq_ctx['text'],'HQ:'+', '.join(hq_ctx['sources'][:2])):
+                    price_records.append(blocks[-1].split('\n',1)[1])
         if use_memory:
             all_mems=memory_rows()
             mems=[all_mems[i] for _,i in idx.rank_relevant(cleanq,[(m['title'],m['content']) for m in all_mems])]
@@ -1025,6 +1038,7 @@ def _api_stream(handler,b):
 
         start_sse(); sse_started=True
         emit({'meta':{'job_id':jid,'model':chosen,'space':space,'nl_handled':False,'sources':sources}})
+        room_draft=[] if float_room and space=='hq' else None
         with api('/v1/chat/completions',payload(j,messages=msgs,max_tokens=out_tokens),timeout=600) as r:
             for raw_line in r:
                 if j['cancel'].is_set():
@@ -1045,10 +1059,20 @@ def _api_stream(handler,b):
                 for ch in pkt.get('choices',[]):
                     delta=(ch.get('delta') or {}).get('content') or ''
                     if isinstance(delta,str) and delta:
+                        if room_draft is not None:
+                            room_draft.append(delta)
+                            continue
                         if space=='personal': delta=delta.replace('@','＠')  # the room relays only ASCII "@ai" lines, so personal answers never reach other AIs
                         with LOCK: j['answer']+=delta
                         emit({'choices':[{'delta':{'content':delta}}]})
-        check=agent.draft_check(cleanq,blocks) if final_state=='done' else ''
+        price_claim_blocked=False
+        if room_draft and final_state=='done':
+            draft=''.join(room_draft)
+            answer=agent.guard_room_price_answer(combined_q,draft,price_records)
+            price_claim_blocked=answer!=draft
+            with LOCK: j['answer']=answer
+            emit({'choices':[{'delta':{'content':answer}}]})
+        check=agent.draft_check(cleanq,blocks) if final_state=='done' and not price_claim_blocked else ''
         if check: emit({'choices':[{'delta':{'content':check}}]})
         emit_done()
     except ConnectionError:

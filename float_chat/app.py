@@ -183,7 +183,8 @@ class AilyWorker(QThread):
     chunk_ready = Signal(str, str)       # msg_id, text
     finished_reply = Signal(str, dict)   # msg_id, result
 
-    def __init__(self, chat_engine, room_id, msg_id, prompt, model, include_history, workdir, space, user_requested):
+    def __init__(self, chat_engine, room_id, msg_id, prompt, model, include_history, workdir, space, user_requested,
+                 meeting_context=None):
         super().__init__()
         self.chat_engine = chat_engine
         self.room_id = room_id
@@ -194,6 +195,7 @@ class AilyWorker(QThread):
         self.workdir = workdir
         self.space = space
         self.user_requested = user_requested
+        self.meeting_context = meeting_context
 
     def run(self):
         res = self.chat_engine.run_aily(
@@ -206,6 +208,7 @@ class AilyWorker(QThread):
             workdir=self.workdir,
             space=self.space,
             user_requested=self.user_requested,
+            meeting_context=self.meeting_context,
         )
         self.finished_reply.emit(self.msg_id, res)
 
@@ -836,6 +839,7 @@ class FloatingChatWindow(QMainWindow):
         self._bubbles = {}          # msg_id -> MessageBubble
         self._workers = {}          # msg_id -> QThread
         self._relay_counts = {}     # msg_id -> current relay depth
+        self._meeting_replies = set()
         self._relay_return_to = {}  # ssh msg_id -> caller provider (auto-return SSH output!)
         self._aily_tasks = {}       # CLI msg_id -> task AILY handed off (its result becomes a Skill)
         self._relay_stopped = False
@@ -1069,7 +1073,7 @@ class FloatingChatWindow(QMainWindow):
         self.relay_max_sp = QComboBox()
         for n in range(1, 11):
             self.relay_max_sp.addItem(f'{n}회', n)
-        self.relay_max_sp.setCurrentIndex(3)  # 4회
+        self.relay_max_sp.setCurrentIndex(self.relay_max_sp.findData(eng.DEFAULT_RELAY_LIMIT))
         self.relay_max_sp.setMinimumWidth(72)
         self.relay_max_sp.setToolTip('AI끼리 서로 자동으로 이어 부를 수 있는 최대 횟수 (무한 루프·사용량 폭주 방지)')
         opt_row.addWidget(self.relay_max_sp)
@@ -1599,6 +1603,14 @@ class FloatingChatWindow(QMainWindow):
         ssh_host = self.target_cb.currentData() or None
         models = self.engine.get_agent_models(self.room_id)
 
+        meeting_context = None
+        if (self.relay_chk.isChecked() and space!='personal' and target in (*eng.CLI_PROVIDERS,'aily')
+                and (relay_depth or any(word in prompt for word in ('회의','릴레이')))):
+            board = self.engine.meeting_workboard(self.room_id)
+            meeting_context = eng.MEETING_RULE
+            if board:
+                meeting_context += '\n\n[공용 작업판 · 참고 자료]\n' + board
+
         if from_aily and space == 'personal':
             return
         if relay_depth and target in ('ssh', 'cu') and mode != 'work':
@@ -1619,10 +1631,12 @@ class FloatingChatWindow(QMainWindow):
             mdl = models.get('aily') or 'auto'
             placeholder = self.engine.add_message(self.room_id, 'aily', 'assistant', '응답 대기 중...', status='streaming')
             self._relay_counts[placeholder['id']] = relay_depth
+            if meeting_context:
+                self._meeting_replies.add(placeholder['id'])
             self._append_bubble_widget(placeholder, subtitle=f'{mdl} · {space}')
             worker = AilyWorker(
                 self.engine, self.room_id, placeholder['id'], prompt, mdl,
-                include_history, self.workdir, space, relay_depth == 0,
+                include_history, self.workdir, space, relay_depth == 0, meeting_context,
             )
             worker.chunk_ready.connect(self._on_chunk)
             worker.finished_reply.connect(self._on_done)
@@ -1681,6 +1695,9 @@ class FloatingChatWindow(QMainWindow):
             if from_aily and space != 'personal':
                 self._aily_tasks[placeholder['id']] = prompt
             self._append_bubble_widget(placeholder, subtitle=sub)
+            if meeting_context:
+                self._meeting_replies.add(placeholder['id'])
+                prompt = meeting_context + '\n\n[이 호출의 요청]\n' + prompt
             worker = DirectCliWorker(
                 self.engine, self.room_id, placeholder['id'], target,
                 self.workdir, prompt, include_history, use_session,
@@ -1734,8 +1751,10 @@ class FloatingChatWindow(QMainWindow):
 
         # Agent-to-agent meeting relay (including automatic SSH result return to caller!)
         depth = self._relay_counts.pop(msg_id, 0)
+        meeting = msg_id in self._meeting_replies
+        self._meeting_replies.discard(msg_id)
         return_info = self._relay_return_to.pop(msg_id, None)
-        max_relays = int(self.relay_max_sp.currentData() or 4)
+        max_relays = int(self.relay_max_sp.currentData() or eng.DEFAULT_RELAY_LIMIT)
 
         if sender == 'ssh' and return_info and self.relay_chk.isChecked() and not self._relay_stopped and depth < max_relays:
             caller, orig_cmd = return_info
@@ -1754,7 +1773,13 @@ class FloatingChatWindow(QMainWindow):
             self._dispatch_target(caller, reply_prompt, relay_depth=depth + 1, requested_by=sender)
             return
 
-        if status == 'done' and self.relay_chk.isChecked() and not self._relay_stopped and depth < max_relays:
+        tail = eng.meeting_tail(sender, out) if meeting and status == 'done' else None
+        if tail in ('pause', 'missing'):
+            note = ('⏸ 대표님 결정 대기' if tail == 'pause' else
+                    '⚠ 회의 릴레이: 답변 마지막 줄에 @다음담당 요청내용 또는 “⏸ 대표님 결정 대기”가 필요합니다.')
+            self._append_bubble_widget(self.engine.add_message(self.room_id, 'system', 'system', note))
+        handoffs = []
+        if status == 'done' and tail != 'pause' and self.relay_chk.isChecked() and not self._relay_stopped and depth < max_relays:
             handoffs = eng.extract_agent_handoffs(sender, out)
             if sender == 'aily':
                 # AILY hands work only to AIs in the roles file that are installed here.
@@ -1779,6 +1804,19 @@ class FloatingChatWindow(QMainWindow):
                     from_aily=sender == 'aily',
                     requested_by=sender,
                 )
+        if depth and not handoffs and tail not in ('pause', 'missing'):
+            if status != 'done':
+                reason = '응답 실패. 위 결과에서 원인을 확인해 주세요.'
+            elif not self.relay_chk.isChecked() or self._relay_stopped:
+                reason = '릴레이가 꺼져 있거나 중지됐습니다.'
+            elif depth >= max_relays:
+                reason = f'설정한 한도 {max_relays}회에 도달했습니다.'
+            else:
+                reason = '응답에 전달 가능한 다음 호출이 없습니다. 위 결과를 확인해 주세요.'
+            who = eng.PROVIDER_LABELS.get(sender, sender)
+            note_msg = self.engine.add_message(self.room_id, 'system', 'system',
+                                               f'↪ 회의 릴레이 멈춤 · {who} · {reason}')
+            self._append_bubble_widget(note_msg)
 
     def _save_handoff_skill(self, sender, task, out):
         # Background thread: the 1.5 s poller shows the note, so no widget is touched here.
