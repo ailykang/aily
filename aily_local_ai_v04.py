@@ -831,6 +831,10 @@ def _api_stream(handler,b):
 
     intent=agent.classify_intent(prompt,has_explicit_file=False)
     memory_request=_FLOAT_MEMORY_REQUEST.fullmatch(prompt)
+    if intent and intent.get('kind')=='save_memory_cmd' and not memory_request and b.get('allow_memory_write') is not True:
+        # An AI relay "…기록해 주세요" asks AILY to track progress in its answer, not to write memory;
+        # refusing with a canned line left the room without an answer. Answer it as an ordinary request.
+        intent=None
     if memory_request or (intent and intent.get('kind')=='save_memory_cmd'):
         receipt=None
         if b.get('allow_memory_write') is not True:

@@ -505,7 +505,7 @@ def main():
                 return json.loads(rows[0][5:])['meta']
             prompt='sample-shop 작업을 HQ 기억에 기록해 주세요. 추천 배너 네 장 확인.'
             for query,allowed in ((prompt,False),('HQ 기억에 기록해 주세요.',True),
-                                  ('방금 작업을 기억해 주세요',False),
+                                  ('HQ 기억에 기록: 방금 작업',False),  # AI relay "기억해 주세요" now gets an ordinary answer, not a save
                                   ('HQ 기억에 기록: 개인 소송 증거 목록',True)):
                 assert 'memory_receipt' not in memory_request(query,allowed)
             receipt=memory_request(prompt,True)['memory_receipt']
