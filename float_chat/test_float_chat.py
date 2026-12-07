@@ -29,6 +29,19 @@ class FloatChatEngineV2Tests(unittest.TestCase):
         self.assertNotIn('@claude', result)
         self.assertNotIn('표본 보고', self.engine.automatic_report(self.room_id, 30, include_excerpt=False))
 
+    def test_completion_alert_kinds_and_running_count(self):
+        self.assertEqual(eng.completion_alert('Codex', 'failed', '한도 도달', 3, 2)[2], 'fail')
+        title, body, kind = eng.completion_alert('Claude', 'done', '보고\n33021 가격을 정해 주세요\n**⏸ 대표님 결정 대기**', 40, 1)
+        self.assertEqual((kind, body), ('pause', '33021 가격을 정해 주세요'))
+        self.assertEqual(eng.completion_alert('Claude', 'done', '완료 보고', 2, 0)[2], 'all_done')
+        self.assertEqual(eng.completion_alert('Claude', 'done', '완료 보고', 20, 1)[2], 'done')
+        self.assertIsNone(eng.completion_alert('Claude', 'done', '짧은 답', 2, 1))
+        self.engine.add_message(self.room_id, 'claude', 'assistant', '실행 중', status='running')
+        self.engine.add_message(self.room_id, 'aily', 'assistant', '대기', status='streaming')
+        self.engine.add_message(self.room_id, 'codex', 'assistant', '끝', status='done')
+        self.assertEqual(self.engine.running_count(self.room_id), 2)
+        self.assertEqual(self.engine.running_count(self.room_id, within_hours=0), 0)
+
     def test_meeting_board_and_end_markers(self):
         with tempfile.TemporaryDirectory() as project:
             base = Path(project)

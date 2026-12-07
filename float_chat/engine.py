@@ -304,6 +304,22 @@ def meeting_tail(sender, output):
     return 'handoff'
 
 
+def completion_alert(who, status, output, elapsed, still_running):
+    """대표에게 띄울 알림 (제목, 본문, 종류) 또는 None. 종류: fail · pause · all_done · done."""
+    lines = [l.strip() for l in (output or '').splitlines() if l.strip()]
+    first = lines[0][:120] if lines else ''
+    if status != 'done':
+        return (f'❌ {who} 실패', first or '응답 없음', 'fail')
+    if lines and lines[-1].strip('*`') == MEETING_PAUSE:
+        ask = lines[-2] if len(lines) > 1 else first
+        return (f'⏸ 결정 필요 · {who}', ask[:160], 'pause')
+    if still_running == 0:
+        return (f'✅ 모두 끝남 · 마지막 {who}', first, 'all_done')
+    if elapsed and float(elapsed) >= 15.0:
+        return (f'✅ {who} 보고 도착 ({elapsed}s) · 진행 중 {still_running}', first, 'done')
+    return None
+
+
 def find_cli_path(provider):
     if provider == 'agy':
         candidates = [
@@ -1069,6 +1085,14 @@ class FloatChatEngine:
                 (new_content, new_status, new_meta, msg_id),
             )
         return {'id': msg_id, 'content': new_content, 'status': new_status}
+
+    def running_count(self, room_id, within_hours=3):
+        # shortcut: 앱이 죽어 'running' 으로 남은 옛 줄은 3시간이 지나면 세지 않는다.
+        with self._db() as c:
+            return c.execute(
+                "SELECT COUNT(*) FROM messages WHERE room_id=? AND status IN ('running','streaming') AND created>=?",
+                (room_id, time.time() - within_hours * 3600),
+            ).fetchone()[0]
 
     def automatic_report(self, room_id, interval_minutes, now=None, *, include_excerpt=True):
         now = time.time() if now is None else now

@@ -1749,9 +1749,15 @@ class FloatingChatWindow(QMainWindow):
             be_tag = ' · v0.9.1' if be == 'v0.9.1' else (' · 직결폴백' if be == 'mac_fallback' else '')
             bubble.set_text(out, f'{t_str}{usage_token_suffix(usage)} · {elapsed}s{sid_tag}{be_tag}', finished=True)
             self._scroll_bottom()
-        if elapsed and float(elapsed) >= 15.0 and self.tray.isVisible():
+        if sender in eng.PROVIDERS and self.tray.isVisible():
             who = eng.PROVIDER_LABELS.get(sender, sender)
-            self.tray.showMessage(f'✅ {who} 보고 도착 ({elapsed}s)', (out or '')[:120], QSystemTrayIcon.Information, 3500)
+            alert = eng.completion_alert(who, status, out, elapsed, self.engine.running_count(self.room_id))
+            if alert:
+                title, body, kind = alert
+                icon = {'fail': QSystemTrayIcon.Critical, 'pause': QSystemTrayIcon.Warning}.get(kind, QSystemTrayIcon.Information)
+                self.tray.showMessage(title, body, icon, 3500 if kind == 'done' else 10000)
+                if kind != 'done':
+                    QApplication.alert(self, 0)  # 작업표시줄 아이콘을 눌러 볼 때까지 깜빡임
 
         task = self._aily_tasks.pop(msg_id, None)
         if task and status == 'done' and out.strip():
