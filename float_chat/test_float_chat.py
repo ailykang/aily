@@ -42,6 +42,30 @@ class FloatChatEngineV2Tests(unittest.TestCase):
         self.assertEqual(self.engine.running_count(self.room_id), 2)
         self.assertEqual(self.engine.running_count(self.room_id, within_hours=0), 0)
 
+    def test_session_open_command_and_viewer(self):
+        import session_view
+        with tempfile.TemporaryDirectory() as home:
+            log = Path(home) / '.claude' / 'projects' / 'D--LocalAI' / 'abc.jsonl'
+            log.parent.mkdir(parents=True)
+            log.write_text('', encoding='utf-8')
+            argv, _ = eng.session_open_command('claude', 'abc', running=True, home=home, python_exe='py')
+            self.assertEqual(argv[-1], str(log))
+            self.assertIsNone(eng.session_open_command('codex', 'zzz', running=True, home=home)[0])
+        self.assertEqual(eng.session_open_command('claude', 'abc', running=False, exe='claude')[0], ['claude', '--resume', 'abc'])
+        self.assertEqual(eng.session_open_command('codex', 'x', running=False, exe='codex')[0], ['codex', 'resume', 'x'])
+        self.assertEqual(eng.session_open_command('agy', 'y', running=False, exe='agy')[0], ['agy', '--conversation', 'y'])
+        self.assertIsNone(eng.session_open_command('claude', None, running=False)[0])
+        msg = self.engine.add_message(self.room_id, 'claude', 'assistant', '끝', meta={'session_id': 's1'})
+        self.assertEqual(self.engine.message_meta(msg['id'])['session_id'], 's1')
+        claude_line = json.dumps({'type': 'assistant', 'message': {'content': [
+            {'type': 'text', 'text': '확인했습니다'}, {'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'ls'}}]}})
+        self.assertEqual(session_view.readable(claude_line)[0], '[답] 확인했습니다')
+        self.assertTrue(session_view.readable(claude_line)[1].startswith('[도구] Bash'))
+        codex_line = json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                                 'content': [{'type': 'output_text', 'text': '패치 완료'}]}})
+        self.assertEqual(session_view.readable(codex_line), ['[답] 패치 완료'])
+        self.assertEqual(session_view.readable('깨진 줄'), [])
+
     def test_meeting_board_and_end_markers(self):
         with tempfile.TemporaryDirectory() as project:
             base = Path(project)

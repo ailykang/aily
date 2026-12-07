@@ -487,6 +487,7 @@ def usage_token_suffix(usage):
 class MessageBubble(QFrame):
     cancel_requested = Signal(str)    # msg_id
     remember_requested = Signal(str)  # text
+    session_requested = Signal(str, str, bool)  # msg_id, sender, running
 
     def __init__(self, msg_id, sender, text, ts=None, status='done', subtitle='', parent=None):
         super().__init__(parent)
@@ -528,6 +529,12 @@ class MessageBubble(QFrame):
         self.remember_btn.setVisible(not self._running and sender != 'system')
         self.remember_btn.clicked.connect(lambda: self.remember_requested.emit(self.body_lbl.text()))
         top.addWidget(self.remember_btn)
+
+        self.session_btn = QPushButton('세션에서 보기')
+        self.session_btn.setToolTip('작업 중이면 진행 내용을 읽기 전용으로, 끝났으면 그 세션을 터미널에서 이어 엽니다')
+        self.session_btn.setVisible(sender in ('claude', 'codex', 'agy'))
+        self.session_btn.clicked.connect(lambda: self.session_requested.emit(self.msg_id, self.sender, self._running))
+        top.addWidget(self.session_btn)
 
         self.cancel_btn = QPushButton('■ 중지')
         self.cancel_btn.setObjectName('cancelBtn')
@@ -1341,6 +1348,22 @@ class FloatingChatWindow(QMainWindow):
         self._unseen = 0
         self.jump_btn.setVisible(False)
 
+    def _open_session_view(self, msg_id, sender, running):
+        meta = self.engine.message_meta(msg_id)
+        sid = meta.get('session_id') or self.engine.get_session_id(self.room_id, sender)
+        py = Path(sys.executable).with_name('python.exe')  # 톡방은 pythonw 로 떠서 콘솔이 없다
+        argv, note = eng.session_open_command(sender, sid, running, python_exe=str(py) if py.exists() else None)
+        if not argv:
+            QMessageBox.information(self, '세션에서 보기', note)
+            return
+        title = f'{eng.PROVIDER_LABELS.get(sender, sender)} · {note}'
+        if not running:
+            note += '\n\n이 창을 연 채로 톡방에서 같은 AI를 부르지 마세요. 같은 세션을 두 곳에서 동시에 열게 됩니다.'
+            QMessageBox.information(self, '세션에서 보기', note)
+        # cmd /k: 오류가 나도 창이 바로 닫히지 않게 한다.
+        subprocess.Popen(['cmd', '/k', 'title', title, '&&', *argv], cwd=str(self.workdir),
+                         creationflags=subprocess.CREATE_NEW_CONSOLE)
+
     def _append_bubble_widget(self, msg, subtitle=''):
         wrap = QWidget()
         row = QHBoxLayout(wrap)
@@ -1354,6 +1377,7 @@ class FloatingChatWindow(QMainWindow):
             bubble.meta_lbl.setText(bubble.meta_lbl.text() + suffix)
         bubble.cancel_requested.connect(self._cancel_msg)
         bubble.remember_requested.connect(self._open_remember_dialog)
+        bubble.session_requested.connect(self._open_session_view)
         bubble.setMaximumWidth(self._bubble_max_width())
         if msg['sender'] == 'user':
             row.addStretch(1)

@@ -20,6 +20,7 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -318,6 +319,37 @@ def completion_alert(who, status, output, elapsed, still_running):
     if elapsed and float(elapsed) >= 15.0:
         return (f'✅ {who} 보고 도착 ({elapsed}s) · 진행 중 {still_running}', first, 'done')
     return None
+
+
+def session_log_path(provider, session_id, home=None):
+    """작업 중인 세션의 기록 파일(JSONL). 없으면 None."""
+    home = Path(home or Path.home())
+    base, pattern = {
+        'claude': (home / '.claude' / 'projects', f'*/{session_id}.jsonl'),
+        'codex': (home / '.codex' / 'sessions', f'**/rollout-*{session_id}.jsonl'),
+    }.get(provider, (None, None))
+    if not base or not session_id or not base.is_dir():
+        return None
+    found = sorted(base.glob(pattern), key=lambda p: p.stat().st_mtime)
+    return found[-1] if found else None
+
+
+def session_open_command(provider, session_id, running, exe=None, home=None, python_exe=None):
+    """[세션에서 보기] 로 띄울 명령 (argv 또는 None, 안내 문구).
+
+    같은 세션을 톡방과 터미널에서 동시에 열면 안 되므로, 작업 중이면 기록 파일만 따라 읽는다.
+    """
+    if not session_id:
+        return None, '이 답에는 아직 기록된 세션이 없습니다. 끝난 뒤 다시 눌러 주세요.'
+    if running:
+        log = session_log_path(provider, session_id, home)
+        if not log:
+            return None, '작업 중에는 이어 열 수 없고, 따라 읽을 기록 파일도 찾지 못했습니다. 끝난 뒤 다시 눌러 주세요.'
+        return [python_exe or sys.executable, str(BASE_DIR / 'session_view.py'), str(log)], '진행 내용 보기 (읽기 전용)'
+    exe = exe or find_cli_path(provider) or provider
+    argv = {'claude': [exe, '--resume', session_id], 'codex': [exe, 'resume', session_id],
+            'agy': [exe, '--conversation', session_id]}.get(provider)
+    return argv, ('세션 이어서 열기' if argv else '세션을 열 수 없는 담당입니다.')
 
 
 def find_cli_path(provider):
@@ -1085,6 +1117,14 @@ class FloatChatEngine:
                 (new_content, new_status, new_meta, msg_id),
             )
         return {'id': msg_id, 'content': new_content, 'status': new_status}
+
+    def message_meta(self, msg_id):
+        with self._db() as c:
+            row = c.execute('SELECT meta_json FROM messages WHERE id=?', (msg_id,)).fetchone()
+        try:
+            return json.loads(row['meta_json']) if row else {}
+        except ValueError:
+            return {}
 
     def running_count(self, room_id, within_hours=3):
         # shortcut: 앱이 죽어 'running' 으로 남은 옛 줄은 3시간이 지나면 세지 않는다.
