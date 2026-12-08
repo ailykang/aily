@@ -4,8 +4,9 @@ import sys
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
-if str(BASE) not in sys.path:
-    sys.path.insert(0, str(BASE))
+for _p in (str(BASE.parent), str(BASE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import app
 

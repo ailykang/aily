@@ -28,6 +28,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+_ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
 from aily_config import CONFIG, FORBIDDEN_PREFIXES, LOCAL_KEYFILE
 
 BASE_DIR = Path(__file__).resolve().parent
