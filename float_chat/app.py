@@ -9,6 +9,8 @@ Features:
 - Local PC or configured SSH host execution + @ssh direct command
 """
 from datetime import date
+import json
+import re
 import subprocess
 import sys
 import threading
@@ -1365,6 +1367,10 @@ class FloatingChatWindow(QMainWindow):
                          creationflags=subprocess.CREATE_NEW_CONSOLE)
 
     def _append_bubble_widget(self, msg, subtitle=''):
+        meta = msg.get('meta') or {}
+        if meta.get('external_agent') and meta.get('display_name') and msg['sender'] not in eng.PROVIDER_LABELS:
+            eng.PROVIDER_LABELS[msg['sender']] = str(meta['display_name']).strip()
+            eng.PROVIDER_COLORS.setdefault(msg['sender'], '#84cc16' if msg['sender'] == 'pickle' else '#0ea5e9')
         wrap = QWidget()
         row = QHBoxLayout(wrap)
         row.setContentsMargins(0, 0, 0, 0)
@@ -1411,6 +1417,8 @@ class FloatingChatWindow(QMainWindow):
             payload = cmd.get('payload') or ''
             if kind == 'send' and payload.strip():
                 self._send_text(payload.strip(), from_mobile=True)
+            elif kind == 'ext_trigger' and payload.strip():
+                self._handle_ext_trigger(payload)
             elif kind == 'web_handoff' and payload.strip():
                 self._send_text(payload.strip(), from_web=True)
             elif kind == 'stop_all':
@@ -1619,6 +1627,28 @@ class FloatingChatWindow(QMainWindow):
         for target in targets:
             self._dispatch_target(target, cleaned, relay_depth=0, image_path=attached,
                                   requested_by=None if from_mobile else 'user')
+
+    def _handle_ext_trigger(self, payload):
+        try:
+            data = json.loads(payload)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        sender = str(data.get('sender') or 'external').strip() or 'external'
+        display_name = str(data.get('display_name') or eng.PROVIDER_LABELS.get(sender, sender)).strip() or sender
+        targets = [t for t in (data.get('targets') or []) if t in eng.PROVIDERS]
+        content = str(data.get('content') or '').strip()
+        if not targets or not content:
+            return
+        if sender not in eng.PROVIDER_LABELS:
+            eng.PROVIDER_LABELS[sender] = display_name
+            eng.PROVIDER_COLORS.setdefault(sender, '#84cc16' if sender == 'pickle' else '#0ea5e9')
+        cleaned = re.sub(r'^(?:\s*@[A-Za-z가-힣0-9_-]+[:,]?)+\s*', '', content).strip() or content
+        prompt = f'[{display_name}] {cleaned}'
+        self._relay_stopped = False
+        for target in targets:
+            self._dispatch_target(target, prompt, relay_depth=0, requested_by=sender)
 
     def _open_remember_dialog(self, _text):
         cur_space = self.space_cb.currentData() or 'auto'

@@ -10,14 +10,14 @@ Endpoints:
   GET  /api/ext/health
   GET  /api/ext/rooms
   GET  /api/ext/rooms/<room_id>/messages?limit=30&after=0
-  POST /api/ext/rooms/<room_id>/messages   {"content": "..."}
+  POST /api/ext/rooms/<room_id>/messages   {"content": "...", "mentions": ["agy"]}  (mentions optional)
 
 Tokens are stored locally in `ext_api_tokens.local.json` (git-ignored).
 """
 import argparse
+from contextlib import contextmanager
 import hmac
 import json
-import re
 import secrets
 import sqlite3
 import sys
@@ -31,10 +31,13 @@ DEFAULT_DB = BASE_DIR / "float_chat.sqlite3"
 DEFAULT_TOKENS_FILE = BASE_DIR / "ext_api_tokens.local.json"
 MAX_BODY_BYTES = 64 * 1024
 MAX_CONTENT_CHARS = 12000
-LOCAL_MENTION_RE = re.compile(
-    r"@(codex|코덱스|claude|클로드|agy|antigravity|안티|안티그래비티|aily|에일리|로컬|all|전체|모두)\b",
-    re.I,
-)
+
+
+def _ensure_engine():
+    if str(BASE_DIR) not in sys.path:
+        sys.path.insert(0, str(BASE_DIR))
+    import engine as eng
+    return eng
 
 
 def load_tokens(tokens_file=None):
@@ -76,10 +79,14 @@ def authenticate(auth_header, tokens_file=None):
     return None
 
 
+@contextmanager
 def _connect(db_path):
     conn = sqlite3.connect(str(db_path), timeout=10)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
@@ -168,6 +175,15 @@ def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
             if not content or len(content) > MAX_CONTENT_CHARS:
                 return self._json(400, {"error": "invalid_content"})
 
+            explicit_mentions = body.get("mentions", None)
+            if explicit_mentions is not None:
+                if not isinstance(explicit_mentions, list) or not all(isinstance(x, str) for x in explicit_mentions):
+                    return self._json(400, {"error": "invalid_mentions"})
+
+            eng = _ensure_engine()
+            targets = eng.parse_external_mentions(content, explicit_mentions=explicit_mentions)
+            triggered = bool(targets)
+
             msg_id = secrets.token_hex(8)
             now = time.time()
             sender = agent["agent_id"]
@@ -176,20 +192,36 @@ def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
                 exists = conn.execute("SELECT 1 FROM rooms WHERE id = ?", (room_id,)).fetchone()
                 if not exists:
                     return self._json(404, {"error": "room_not_found"})
-                triggered = bool(LOCAL_MENTION_RE.search(content))
-                if triggered:
-                    if str(BASE_DIR) not in sys.path:
-                        sys.path.insert(0, str(BASE_DIR))
-                    from engine import FloatChatEngine
-                    FloatChatEngine(db_path=db_path).enqueue_command(room_id, "send", f"[{agent['name']}] {content}")
-                else:
-                    conn.execute(
-                        "INSERT INTO messages (id, room_id, sender, role, content, status, meta_json, created) "
-                        "VALUES (?, ?, ?, 'assistant', ?, 'done', ?, ?)",
-                        (msg_id, room_id, sender, content, meta, now),
-                    )
-                    conn.commit()
-            return self._json(201, {"ok": True, "id": msg_id, "room_id": room_id, "sender": sender, "triggered": triggered, "created": now})
+                conn.execute(
+                    "INSERT INTO messages (id, room_id, sender, role, content, status, meta_json, created) "
+                    "VALUES (?, ?, ?, 'assistant', ?, 'done', ?, ?)",
+                    (msg_id, room_id, sender, content, meta, now),
+                )
+                conn.commit()
+            if triggered:
+                trigger_payload = json.dumps(
+                    {
+                        "msg_id": msg_id,
+                        "sender": sender,
+                        "display_name": agent["name"],
+                        "targets": targets,
+                        "content": content,
+                    },
+                    ensure_ascii=False,
+                )
+                eng.FloatChatEngine(db_path=db_path).enqueue_command(room_id, "ext_trigger", trigger_payload)
+            return self._json(
+                201,
+                {
+                    "ok": True,
+                    "id": msg_id,
+                    "room_id": room_id,
+                    "sender": sender,
+                    "triggered": triggered,
+                    "targets": targets,
+                    "created": now,
+                },
+            )
 
     return ExtAPIHandler
 

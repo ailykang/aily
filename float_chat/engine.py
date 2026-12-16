@@ -234,27 +234,85 @@ def list_ssh_hosts():
     return [f'{user}@{host}' if user else host]
 
 
+_FENCED_CODE_RE = re.compile(r'```[\s\S]*?```')
+_INLINE_CODE_RE = re.compile(r'`[^`\r\n]+`')
+_EXT_LEADING_LINE_RE = re.compile(
+    r'^(?:(?:[-•*>]|\d{1,2}[.)])\s*)?((?:@[A-Za-z가-힣0-9_-]+(?:[,:]|\s|$)\s*)+)'
+)
+
+
+def strip_code_spans(text):
+    """Remove fenced code blocks and inline backtick code spans before mention parsing."""
+    raw = text or ''
+    if '`' not in raw:
+        return raw
+    return _INLINE_CODE_RE.sub('', _FENCED_CODE_RE.sub('', raw))
+
+
+def _resolve_mention_target(tok, allowed=ALL_TARGETS):
+    low = (tok or '').lstrip('@').strip().casefold()
+    if not low or low in _EXT_MENTIONS:
+        return []
+    mapped = MENTION_ALIASES.get(low)
+    if mapped == 'all':
+        return [p for p in PROVIDERS if p in allowed]
+    if mapped and mapped in allowed:
+        return [mapped]
+    return []
+
+
 def parse_mentions(text, default_target='aily'):
     raw = (text or '').strip()
     if not raw:
         return [], ''
-    tokens = re.findall(r'@([A-Za-z가-힣0-9_-]+)', raw)
+    tokens = re.findall(r'@([A-Za-z가-힣0-9_-]+)', strip_code_spans(raw))
     targets = []
+    ext_only = False
     for tok in tokens:
-        mapped = MENTION_ALIASES.get(tok.casefold())
-        if mapped == 'all':
-            for p in PROVIDERS:
-                if p not in targets:
-                    targets.append(p)
-        elif mapped and mapped not in targets:
-            targets.append(mapped)
-    if not targets:
+        low = tok.casefold()
+        if low in _EXT_MENTIONS:
+            ext_only = True
+            continue
+        for mapped in _resolve_mention_target(tok, allowed=ALL_TARGETS):
+            if mapped not in targets:
+                targets.append(mapped)
+    if not targets and not ext_only:
         t = default_target if default_target in ALL_TARGETS else 'aily'
         targets = [t]
     cleaned = re.sub(r'^(?:\s*@[A-Za-z가-힣0-9_-]+)+\s*', '', raw).strip()
     if not cleaned:
         cleaned = raw
     return targets, cleaned
+
+
+def parse_external_mentions(text, explicit_mentions=None):
+    """Extract local AI targets for an external-agent message.
+
+    - If explicit_mentions is provided (list/tuple), only those valid local targets are returned.
+    - Otherwise, strips fenced/inline code spans and only matches leading @mentions at line start,
+      ignoring explanatory mentions mid-sentence and blocking privileged targets (ssh, cu).
+    """
+    targets = []
+    if explicit_mentions is not None:
+        for item in explicit_mentions:
+            for mapped in _resolve_mention_target(str(item), allowed=PROVIDERS):
+                if mapped not in targets:
+                    targets.append(mapped)
+        return targets
+
+    scan = strip_code_spans(text or '')
+    for line in scan.splitlines():
+        line_s = line.strip()
+        if not line_s:
+            continue
+        m = _EXT_LEADING_LINE_RE.match(line_s)
+        if not m:
+            continue
+        for tok in re.findall(r'@([A-Za-z가-힣0-9_-]+)', m.group(1)):
+            for mapped in _resolve_mention_target(tok, allowed=PROVIDERS):
+                if mapped not in targets:
+                    targets.append(mapped)
+    return targets
 
 
 AILY_RISKY = re.compile(
