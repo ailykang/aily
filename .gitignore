@@ -45,3 +45,6 @@ CODEX_REPORT.md
 
 # internal work notes
 CODEX_*.md
+ext_api_tokens.local.json
+external_peers.local.json
+cloudflared.exe

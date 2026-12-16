@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Standalone Inbound External Agent API for float_chat (AILY OSS).
+
+Allows external hosted agents (e.g., Pickle, Muse, Grok Bot, custom bots)
+to read float_chat rooms/messages and post replies using Bearer token auth,
+without relying on any third-party relay service.
+
+Endpoints:
+  GET  /api/ext/health
+  GET  /api/ext/rooms
+  GET  /api/ext/rooms/<room_id>/messages?limit=30&after=0
+  POST /api/ext/rooms/<room_id>/messages   {"content": "..."}
+
+Tokens are stored locally in `ext_api_tokens.local.json` (git-ignored).
+"""
+import argparse
+import hmac
+import json
+import secrets
+import sqlite3
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_DB = BASE_DIR / "float_chat.sqlite3"
+DEFAULT_TOKENS_FILE = BASE_DIR / "ext_api_tokens.local.json"
+MAX_BODY_BYTES = 64 * 1024
+MAX_CONTENT_CHARS = 12000
+
+
+def load_tokens(tokens_file=None):
+    path = Path(tokens_file) if tokens_file else DEFAULT_TOKENS_FILE
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def issue_token(agent_id, display_name, tokens_file=None):
+    """Create or rotate a Bearer token for an external agent."""
+    path = Path(tokens_file) if tokens_file else DEFAULT_TOKENS_FILE
+    tokens = load_tokens(path)
+    token = "fc_ext_" + secrets.token_urlsafe(32)
+    tokens[agent_id] = {
+        "agent_id": agent_id,
+        "name": display_name,
+        "token": token,
+        "created_at": time.time(),
+    }
+    path.write_text(json.dumps(tokens, ensure_ascii=False, indent=2), encoding="utf-8")
+    return token
+
+
+def authenticate(auth_header, tokens_file=None):
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return None
+    supplied = auth_header[7:].strip()
+    if not supplied:
+        return None
+    for info in load_tokens(tokens_file).values():
+        expected = str(info.get("token") or "")
+        if expected and hmac.compare_digest(supplied, expected):
+            return info
+    return None
+
+
+def _connect(db_path):
+    conn = sqlite3.connect(str(db_path), timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
+    class ExtAPIHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _json(self, status, payload):
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _require_auth(self):
+            agent = authenticate(self.headers.get("Authorization", ""), tokens_file)
+            if not agent:
+                self._json(401, {"error": "unauthorized"})
+                return None
+            return agent
+
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path.rstrip("/")
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/api/ext/health":
+                return self._json(200, {"ok": True, "service": "float_chat_ext_api"})
+
+            agent = self._require_auth()
+            if not agent:
+                return
+
+            if path == "/api/ext/rooms":
+                with _connect(db_path) as conn:
+                    rows = conn.execute("SELECT id, name, workdir, created FROM rooms ORDER BY created ASC").fetchall()
+                return self._json(200, {"rooms": [dict(r) for r in rows]})
+
+            parts = [p for p in path.split("/") if p]
+            # /api/ext/rooms/<room_id>/messages
+            if len(parts) == 5 and parts[:3] == ["api", "ext", "rooms"] and parts[4] == "messages":
+                room_id = parts[3]
+                try:
+                    limit = max(1, min(100, int((qs.get("limit") or ["30"])[0])))
+                    after = float((qs.get("after") or ["0"])[0])
+                except ValueError:
+                    return self._json(400, {"error": "invalid query parameters"})
+                with _connect(db_path) as conn:
+                    rows = conn.execute(
+                        "SELECT id, room_id, sender, role, content, status, created "
+                        "FROM messages WHERE room_id = ? AND created > ? "
+                        "ORDER BY created DESC LIMIT ?",
+                        (room_id, after, limit),
+                    ).fetchall()
+                items = [dict(r) for r in reversed(rows)]
+                return self._json(200, {"room_id": room_id, "messages": items})
+
+            return self._json(404, {"error": "not_found"})
+
+        def do_POST(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path.rstrip("/")
+            agent = self._require_auth()
+            if not agent:
+                return
+
+            parts = [p for p in path.split("/") if p]
+            if not (len(parts) == 5 and parts[:3] == ["api", "ext", "rooms"] and parts[4] == "messages"):
+                return self._json(404, {"error": "not_found"})
+
+            room_id = parts[3]
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return self._json(400, {"error": "invalid content-length"})
+            if length <= 0 or length > MAX_BODY_BYTES:
+                return self._json(400, {"error": "body_too_large_or_empty"})
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                return self._json(400, {"error": "invalid_json"})
+
+            content = str(body.get("content") or "").strip()
+            if not content or len(content) > MAX_CONTENT_CHARS:
+                return self._json(400, {"error": "invalid_content"})
+
+            msg_id = secrets.token_hex(8)
+            now = time.time()
+            sender = agent["agent_id"]
+            meta = json.dumps({"external_agent": True, "display_name": agent["name"]}, ensure_ascii=False)
+            with _connect(db_path) as conn:
+                exists = conn.execute("SELECT 1 FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                if not exists:
+                    return self._json(404, {"error": "room_not_found"})
+                conn.execute(
+                    "INSERT INTO messages (id, room_id, sender, role, content, status, meta_json, created) "
+                    "VALUES (?, ?, ?, 'assistant', ?, 'done', ?, ?)",
+                    (msg_id, room_id, sender, content, meta, now),
+                )
+                conn.commit()
+            return self._json(201, {"ok": True, "id": msg_id, "room_id": room_id, "sender": sender, "created": now})
+
+    return ExtAPIHandler
+
+
+def main():
+    ap = argparse.ArgumentParser(description="float_chat External Agent API Server")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8771)
+    ap.add_argument("--db", default=str(DEFAULT_DB))
+    ap.add_argument("--tokens", default=str(DEFAULT_TOKENS_FILE))
+    ap.add_argument("--issue", nargs=2, metavar=("AGENT_ID", "DISPLAY_NAME"), help="Issue a Bearer token and exit")
+    args = ap.parse_args()
+
+    if args.issue:
+        tok = issue_token(args.issue[0], args.issue[1], args.tokens)
+        print(json.dumps({"agent_id": args.issue[0], "name": args.issue[1], "token": tok}, ensure_ascii=False))
+        return
+
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.db, args.tokens))
+    print(f"float_chat External Agent API listening on http://{args.host}:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -138,6 +138,27 @@ MENTION_ALIASES = {
     '모두': 'all',
 }
 
+
+def _load_ext_agents():
+    p = BASE_DIR / 'ext_api_tokens.local.json'
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_EXT_MENTIONS = set()
+for _aid, _info in _load_ext_agents().items():
+    _name = str((_info or {}).get('name') or _aid).strip()
+    PROVIDER_LABELS[_aid] = _name
+    PROVIDER_COLORS[_aid] = '#84cc16' if _aid == 'pickle' else '#0ea5e9'
+    _EXT_MENTIONS.add(_aid.casefold())
+    if _name:
+        _EXT_MENTIONS.add(_name.casefold())
+
 _SECRET_PATTERNS = (
     (re.compile(r'(?i)(bearer\s+)[A-Za-z0-9._\-]{16,}'), r'\1[REDACTED]'),
     (re.compile(r'\bsk-[A-Za-z0-9_\-]{16,}\b'), '[REDACTED_KEY]'),
@@ -1275,7 +1296,7 @@ class FloatChatEngine:
             try:
                 if os.name == 'nt':
                     try:
-                        tree = subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True, timeout=10)
+                        tree = subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True, timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                         if tree.returncode == 0:
                             return True
                     except (OSError, subprocess.TimeoutExpired):

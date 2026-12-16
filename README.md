@@ -1,8 +1,15 @@
 # AILY
 
-**내 PC의 무료 로컬 AI가 Claude·Codex·Antigravity에게 일을 나눠 맡기고 결과를 정리합니다.**
+> **내 PC의 무료 로컬 AI가 Claude · Codex · Antigravity, 그리고 외부 AI 에이전트까지 한 방에서 지휘합니다.**
 
-AILY는 Windows PC에서 돌아가는 개인 AI 작업 공간입니다. 질문은 내 PC의 로컬 모델이 먼저 받습니다. 톡방에서는 로컬 AI가 답 끝에 `@codex 할 일` 같은 줄을 쓰면 그 일이 해당 AI 도구(Codex CLI·Claude Code·Antigravity CLI)에 전달되고, 사용자가 `@이름`으로 직접 부를 수도 있습니다. 비싼 AI는 꼭 필요한 일에만 쓰게 됩니다.
+![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?logo=windows&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![Local-First](https://img.shields.io/badge/Local--First-SQLite%20%2B%20llama.cpp-10B981)
+![Zero Relay](https://img.shields.io/badge/External%20Agent%20API-Native%20HTTPS-111111)
+
+AILY는 Windows PC에서 돌아가는 **로컬 우선(Local-First) 멀티 AI 오케스트레이터**입니다.
+질문은 내 PC의 무료 로컬 모델이 먼저 받고, 꼭 필요한 일만 톡방(`float_chat`)에서 **Codex CLI · Claude Code · Antigravity CLI**에 실시간 스트리밍으로 나눠 맡깁니다.
+여기에 **별도 제3자 중계 서비스 없이 내 톡방이 직접 여는 순정 외부 에이전트 API(`ext_api.py`)**까지 내장해, 외부 클라우드 에이전트도 내 PC 단톡방에 직접 초대해 협업할 수 있습니다.
 
 ![톡방 예시 화면: 로컬 AI가 Codex와 Claude에게 일을 나누고 결과를 정리한다](docs/images/talkroom.png)
 
@@ -65,8 +72,31 @@ AILY 본체는 Windows 전용입니다. Mac은 Windows AILY가 빌려 쓰는 보
 - **실패·결정 대기·전체 완료 알림 및 정기 보고 (`⏰`)**. 톡방 작업 중 실패·결정 대기·전체 완료가 발생하면 바로 알려주며, 정기 중간 보고를 켜면 기록된 AI 답변을 바탕으로 AILY가 현황을 요약해 줍니다.
 - **톡방 AI 보고 공유 & 릴레이 안전 차단 안내**. 톡방의 다른 AI가 남긴 최근 보고를 AILY가 함께 참고해 정리합니다(개인 공간 격리). 승인 대기·보류 문구나 고위험 작업은 자동 위임을 차단하고 사유를 톡방에 표시합니다.
 - **화면 캡처·자동 조작 (`📸` / `@cu`) & 모바일 관제 (`📱`)**. `📸` 버튼으로 화면을 캡처해 질문하거나 `@cu`로 화면 조작(ESC 즉시 중단)을 맡길 수 있고, `📱` 버튼으로 Tailscale 사설망 전용 모바일 웹에서 실시간 모니터링·전송·중지를 할 수 있습니다.
-- **하위 프로세스까지 중지**. 중지 버튼은 맡긴 AI의 하위 프로세스까지 함께 끕니다.
+- **하위 프로세스까지 중지**. 중지 버튼은 맡긴 AI의 하위 프로세스까지 함께 끕니다. (`CREATE_NO_WINDOW` 적용으로 콘솔 창 깜빡임 방지)
 - **Codex 도구 설명 줄이기**. 톡방에서 Codex를 부를 때는 다중 에이전트·앱 기능을 끄고 실행해 매번 다시 보내는 도구 설명을 줄입니다. 사용자의 Codex 전역 설정은 바꾸지 않습니다.
+
+## 외부 AI 에이전트 직접 연결 (`ext_api.py` · 중계 서비스 불필요)
+
+제3자 채팅 중계 서비스나 클라우드 메일함 폴링에 의존하지 않고, **내 PC의 `float_chat`이 직접 안전한 인바운드 HTTP API를 열어 외부 AI 에이전트(호스팅 에이전트, 커스텀 봇 등)를 단톡방 멤버로 초대**할 수 있습니다.
+
+- **로컬 토큰 인증 (`Bearer`)**: 에이전트별 토큰은 `float_chat/ext_api_tokens.local.json`(Git 제외)에만 저장됩니다.
+- **무한 루프 원천 차단**: 외부 에이전트가 게시한 메시지는 자동 릴레이나 로컬 명령 큐를 타지 않으며, `@에이전트이름`으로 멘션할 때 로컬 AILY가 대신 응답하지 않습니다.
+- **비용 0원 HTTPS 연결**: `cloudflared`(Cloudflare Named Tunnel) 등을 연결하면 내 도메인으로 외부 에이전트가 바로 접속해 읽고 답장할 수 있습니다.
+
+```powershell
+# 1. 외부 에이전트용 Bearer 토큰 발급
+python float_chat\ext_api.py --issue mybot "마이봇"
+
+# 2. 외부 에이전트 API 서버 실행 (기본 127.0.0.1:8771)
+python float_chat\ext_api.py --host 127.0.0.1 --port 8771
+```
+
+| 메서드 | 경로 | 설명 |
+| --- | --- | --- |
+| `GET` | `/api/ext/health` | API 서버 상태 확인 |
+| `GET` | `/api/ext/rooms` | 톡방 목록 조회 (`Bearer` 인증) |
+| `GET` | `/api/ext/rooms/<room_id>/messages?limit=30&after=0` | 최근 메시지 조회 (`Bearer` 인증) |
+| `POST` | `/api/ext/rooms/<room_id>/messages` | 에이전트 이름으로 답장 게시 (`{"content": "..."}`) |
 
 최신 변경 이력은 [업데이트 기록 (CHANGELOG.md)](CHANGELOG.md)에서 확인할 수 있습니다.
 
