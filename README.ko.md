@@ -9,6 +9,12 @@
 ![Local-First](https://img.shields.io/badge/Local--First-SQLite%20%2B%20llama.cpp-10B981)
 ![Zero Relay](https://img.shields.io/badge/External%20Agent%20API-Native%20HTTPS-111111)
 
+<p align="center">
+  <img src="docs/images/demo.gif" alt="AILY 플로팅 톡방 시연 GIF: 무료 로컬 AI 분류 → Codex 구현 → Claude 교차 검토 → 미검증 Skill 저장" width="520" />
+  <br />
+  <sub><em>실제 PySide6 <code>float_chat</code> UI에서 더미 저장소(<code>demo-shop</code>)로 촬영한 14초 동작 시연: 무료 로컬 1차 분류 → Codex 수정 → Claude 교차 검토 → 미검증 Skill 저장.</em></sub>
+</p>
+
 AILY는 Windows PC에서 돌아가는 **로컬 우선(Local-First) 멀티 AI 오케스트레이터**입니다.
 질문은 내 PC의 무료 로컬 모델이 먼저 받고, 꼭 필요한 일만 톡방(`float_chat`)에서 **Codex CLI · Claude Code · Antigravity CLI**에 실시간 스트리밍으로 나눠 맡깁니다.
 여기에 **별도 제3자 중계 서비스 없이 내 톡방이 직접 여는 순정 외부 에이전트 API(`ext_api.py`)**까지 내장해, 외부 클라우드 에이전트도 내 PC 단톡방에 직접 초대해 협업할 수 있습니다.

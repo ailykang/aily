@@ -9,6 +9,12 @@
 ![Local-First](https://img.shields.io/badge/Local--First-SQLite%20%2B%20llama.cpp-10B981)
 ![Zero Relay](https://img.shields.io/badge/External%20Agent%20API-Native%20HTTPS-111111)
 
+<p align="center">
+  <img src="docs/images/demo.gif" alt="AILY floating talk room demo: local LLM triages, delegates to Codex and Claude, and saves a reusable Skill" width="520" />
+  <br />
+  <sub><em>14-second walkthrough rendered directly from the real PySide6 <code>float_chat</code> UI (sanitized <code>demo-shop</code> sample): local triage ($0) → Codex fix → Claude cross-review → Unverified Skill saved.</em></sub>
+</p>
+
 **AILY** is a **local-first multi-AI orchestrator for Windows** built to save paid AI quota without giving up power.
 Your free on-device model (`llama.cpp`) handles everyday questions and local document search first. When deeper coding, analysis, or review is needed, AILY delegates narrowly scoped tasks in its floating talk room (`float_chat`) to **Codex CLI, Claude Code, and Antigravity CLI** with live streaming—and saves completed results as reusable **unverified Skills** so you don't pay twice for the same work.
 
