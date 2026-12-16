@@ -17,8 +17,10 @@ Tokens are stored locally in `ext_api_tokens.local.json` (git-ignored).
 import argparse
 import hmac
 import json
+import re
 import secrets
 import sqlite3
+import sys
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +31,10 @@ DEFAULT_DB = BASE_DIR / "float_chat.sqlite3"
 DEFAULT_TOKENS_FILE = BASE_DIR / "ext_api_tokens.local.json"
 MAX_BODY_BYTES = 64 * 1024
 MAX_CONTENT_CHARS = 12000
+LOCAL_MENTION_RE = re.compile(
+    r"@(codex|코덱스|claude|클로드|agy|antigravity|안티|안티그래비티|aily|에일리|로컬|all|전체|모두)\b",
+    re.I,
+)
 
 
 def load_tokens(tokens_file=None):
@@ -170,13 +176,20 @@ def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
                 exists = conn.execute("SELECT 1 FROM rooms WHERE id = ?", (room_id,)).fetchone()
                 if not exists:
                     return self._json(404, {"error": "room_not_found"})
-                conn.execute(
-                    "INSERT INTO messages (id, room_id, sender, role, content, status, meta_json, created) "
-                    "VALUES (?, ?, ?, 'assistant', ?, 'done', ?, ?)",
-                    (msg_id, room_id, sender, content, meta, now),
-                )
-                conn.commit()
-            return self._json(201, {"ok": True, "id": msg_id, "room_id": room_id, "sender": sender, "created": now})
+                triggered = bool(LOCAL_MENTION_RE.search(content))
+                if triggered:
+                    if str(BASE_DIR) not in sys.path:
+                        sys.path.insert(0, str(BASE_DIR))
+                    from engine import FloatChatEngine
+                    FloatChatEngine(db_path=db_path).enqueue_command(room_id, "send", f"[{agent['name']}] {content}")
+                else:
+                    conn.execute(
+                        "INSERT INTO messages (id, room_id, sender, role, content, status, meta_json, created) "
+                        "VALUES (?, ?, ?, 'assistant', ?, 'done', ?, ?)",
+                        (msg_id, room_id, sender, content, meta, now),
+                    )
+                    conn.commit()
+            return self._json(201, {"ok": True, "id": msg_id, "room_id": room_id, "sender": sender, "triggered": triggered, "created": now})
 
     return ExtAPIHandler
 
