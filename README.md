@@ -147,6 +147,10 @@ python float_chat\ext_api.py --host 127.0.0.1 --port 8771
 # 3. (In a separate terminal) Expose over HTTPS for free via Cloudflare Quick Tunnel
 cloudflared tunnel --url http://127.0.0.1:8771
 # For permanent setups, bind a Cloudflare Named Tunnel to your own domain.
+
+# 4. (Recommended) Keep ext_api + Named Tunnel running automatically across reboots (windowless + auto-restart)
+.\float_chat\setup_ext_bridge.ps1 -TunnelConfig "$env:USERPROFILE\.cloudflared\config.yml" -Port 8771
+# Remove anytime: .\float_chat\setup_ext_bridge.ps1 -Uninstall
 ```
 
 Example requests from an external agent or script:

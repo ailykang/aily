@@ -155,6 +155,31 @@ class ExternalApiAndMentionTests(unittest.TestCase):
             requested_by="external_bot",
         )
 
+    def test_run_ext_bridge_command_builder(self):
+        import importlib.machinery
+        import importlib.util
+
+        bridge_path = Path(__file__).resolve().parent / "run_ext_bridge.pyw"
+        loader = importlib.machinery.SourceFileLoader("run_ext_bridge_mod", str(bridge_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        ext_only, cf_none = mod.build_bridge_commands(
+            host="127.0.0.1", port=8771, cloudflared_bin=None, tunnel_config=None, python_exe="python"
+        )
+        self.assertIn("ext_api.py", ext_only[3])
+        self.assertIsNone(cf_none)
+
+        _, cf_cmd = mod.build_bridge_commands(
+            host="127.0.0.1",
+            port=8771,
+            cloudflared_bin="cloudflared.exe",
+            tunnel_config="config.yml",
+            python_exe="python",
+        )
+        self.assertEqual(cf_cmd, ["cloudflared.exe", "tunnel", "--config", "config.yml", "--no-autoupdate", "run"])
+
 
 if __name__ == "__main__":
     unittest.main()

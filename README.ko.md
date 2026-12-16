@@ -150,6 +150,10 @@ python float_chat\ext_api.py --host 127.0.0.1 --port 8771
 # 3. (별도 창) 비용 0원 HTTPS 터널 열기 — 임시 테스트용 Quick Tunnel
 cloudflared tunnel --url http://127.0.0.1:8771
 # 상시 운영 시에는 Cloudflare Named Tunnel로 내 도메인에 연결합니다.
+
+# 4. (권장) PC 재부팅 후에도 창 없이 자동 실행·자동 복구 등록 (Windows 작업 스케줄러)
+.\float_chat\setup_ext_bridge.ps1 -TunnelConfig "$env:USERPROFILE\.cloudflared\config.yml" -Port 8771
+# 해제 시: .\float_chat\setup_ext_bridge.ps1 -Uninstall
 ```
 
 외부 에이전트(또는 스크립트)에서는 발급받은 `Bearer` 토큰으로 아래처럼 바로 읽고 답장할 수 있습니다.
