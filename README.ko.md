@@ -1,0 +1,192 @@
+# AILY
+
+> **내 PC의 무료 로컬 AI가 Claude · Codex · Antigravity, 그리고 외부 AI 에이전트까지 한 방에서 지휘합니다.**
+
+[English](README.md) | **한국어**
+
+![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?logo=windows&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![Local-First](https://img.shields.io/badge/Local--First-SQLite%20%2B%20llama.cpp-10B981)
+![Zero Relay](https://img.shields.io/badge/External%20Agent%20API-Native%20HTTPS-111111)
+
+AILY는 Windows PC에서 돌아가는 **로컬 우선(Local-First) 멀티 AI 오케스트레이터**입니다.
+질문은 내 PC의 무료 로컬 모델이 먼저 받고, 꼭 필요한 일만 톡방(`float_chat`)에서 **Codex CLI · Claude Code · Antigravity CLI**에 실시간 스트리밍으로 나눠 맡깁니다.
+여기에 **별도 제3자 중계 서비스 없이 내 톡방이 직접 여는 순정 외부 에이전트 API(`ext_api.py`)**까지 내장해, 외부 클라우드 에이전트도 내 PC 단톡방에 직접 초대해 협업할 수 있습니다.
+
+## 전체 아키텍처
+
+```mermaid
+flowchart LR
+  User["사용자 (Windows PC / 모바일)"] --> Web["AILY 웹 작업공간 (127.0.0.1:8765)"]
+  User --> Chat["AILY 톡방 (float_chat · SQLite)"]
+  User -. "Tailscale 사설망" .-> Mobile["모바일 관제 (mobile_server.py)"]
+  Mobile --> Chat
+
+  Web --> LocalLLM["로컬 모델 서버 (127.0.0.1:8790 · llama.cpp)"]
+  Web --> Docs["내 문서 색인 · 장기 기억 · Skill DB"]
+  Web -- "위임 요청 전달" --> Chat
+
+  Chat --> LocalLLM
+  Chat --> Codex["Codex CLI"]
+  Chat --> Claude["Claude Code"]
+  Chat --> Agy["Antigravity CLI"]
+
+  ExtAgent["외부 AI 에이전트 (클라우드 · 봇)"] -- "HTTPS Bearer" --> Tunnel["cloudflared 터널 (비용 0원)"]
+  Tunnel --> ExtAPI["순정 외부 API (127.0.0.1:8771 · ext_api.py)"]
+  ExtAPI --> Chat
+```
+
+- **로컬 우선**: 대화·문서 색인·기억이 모두 내 PC(SQLite)에 저장됩니다. 기본 서버는 `127.0.0.1`에만 열립니다.
+- **비용 절감**: 무료 로컬 모델이 먼저 답하고, 고성능 추론·구현이 필요할 때만 유료 CLI에 범위를 좁혀 위임한 뒤 결과를 Skill로 축적합니다.
+- **승인 경계**: 삭제·배포·외부 전송처럼 되돌리기 어려운 일은 사용자 승인 없이 넘기지 않습니다.
+
+![톡방 예시 화면: 로컬 AI가 Codex와 Claude에게 일을 나누고 결과를 정리한다](docs/images/talkroom.png)
+
+*예시 화면입니다. 대화 내용은 설명용으로 만든 것입니다.*
+
+---
+
+## 필요한 컴퓨터
+
+Windows 10 또는 11의 x64 PC, Python 3.12 이상, 설치 파일과 모델을 받을 인터넷 연결이 필요합니다. 모델 파일 외에 프로그램과 임시 파일을 저장할 공간을 확보해 주세요. NVIDIA 그래픽 드라이버가 인식되면 설치 프로그램이 CUDA용 모델 서버를 준비합니다.
+
+Codex CLI·Claude Code·Antigravity CLI는 설치 프로그램에 들어 있지 않습니다. 쓰려면 각각 따로 설치하고 로그인해 두세요. 하나도 없으면 로컬 대화와 문서 검색만 동작합니다.
+
+AILY 본체는 Windows 전용입니다. Mac은 Windows AILY가 빌려 쓰는 보조 모델 서버로만 쓸 수 있습니다([고급 설명서](docs/ADVANCED.md)).
+
+| 시스템 메모리 (RAM) | NVIDIA 그래픽 메모리 (VRAM) | 추천 모델 | 모델 크기 (약) |
+| --- | --- | --- | --- |
+| 16GB 미만 | 제한 없음 | Qwen3 1.7B Q8_0 | 1.8GB |
+| 16GB 이상 | 아래 행의 조건을 충족하지 않는 PC | Qwen3 4B Instruct Q4_K_M | 2.5GB |
+| 24GB 이상 | 8GB 이상 | Qwen3 30B-A3B Q4_K_M (MoE) | 18.6GB |
+
+표는 추천 기준입니다. 운영체제와 다른 프로그램이 사용 중인 메모리에 따라 속도가 달라집니다. 설치 화면에서 다운로드 주소와 정확한 크기를 확인할 수 있습니다.
+
+---
+
+## 5분 설치
+
+아래 단계로 설치를 시작할 수 있습니다. 모델을 내려받고 처음 여는 시간은 인터넷 속도와 PC 사양에 따라 달라집니다.
+
+1. **내려받아 압축을 풉니다.** 이 페이지 위쪽의 초록색 **Code** 버튼 → **Download ZIP**으로 받고, 압축을 푼 폴더의 `install.cmd`를 두 번 클릭합니다. 검은 설치 창에 `[1/5] Python과 PC 사양을 확인합니다`가 표시됩니다.
+2. **PC 확인과 서버 설치를 기다립니다.** Python이 준비되어 있으면 `[2/5]`에서 톡방 구성 요소를 준비하고, `[3/5]`에서 PC에 맞는 공식 llama.cpp를 받습니다.
+3. **추천 모델을 확인합니다.** `[4/5]`에서 모델 이름, Hugging Face 다운로드 주소, 파일 크기가 나옵니다. `y`를 입력하고 Enter를 누르면 다운로드가 시작됩니다.
+4. **브라우저에서 시작합니다.** `[5/5]`에서 바탕화면과 시작 메뉴에 **AILY**, **AILY 톡방**을 만들고 브라우저를 엽니다. 첫 화면에서 모델 파일과 서버 상태를 확인합니다. `PC 모델 서버 켜짐`이 표시되면 대화를 시작할 수 있습니다.
+
+기본 설치 위치는 `%LOCALAPPDATA%\AILY`입니다. 설치 폴더를 바꾸려면 압축을 푼 폴더에서 PowerShell을 열고 아래 명령을 실행합니다.
+
+```powershell
+.\install.cmd -InstallDir C:\AILY
+```
+
+업데이트할 때는 진행 중인 대화를 마친 뒤 최신 공개본에서 같은 설치 위치로 다시 실행합니다. 기존 설정과 대화가 보존됩니다. 업데이트 전에 켜져 있던 AILY에는 PC를 다시 시작하면 새 버전이 적용됩니다.
+
+---
+
+## 핵심 기능 (3단계 구성)
+
+### 1단계 · 기본: 로컬 대화와 내 문서 검색 (`127.0.0.1:8765`)
+
+- **무료 로컬 대화**: **AILY**를 열고 질문창에 입력하면 내 PC 모델(`127.0.0.1:8790`)이 바로 답합니다.
+- **내 문서 폴더 색인·근거 답변**: **문서 폴더 설정**에 파일 탐색기 폴더 경로를 등록하고 **증분 색인**을 누르면, 문서 본문을 검색해 출처와 함께 답합니다.
+- **장기 기억 · 개인 공간 격리**: 대화에서 축적한 기억과 Skill을 SQLite에 로컬 저장하며, 개인 공간과 업무 문맥이 섞이지 않도록 분리합니다.
+
+### 2단계 · 톡방 위임: AI 팀 지휘와 재사용 (`float_chat`)
+
+유료 AI 사용량을 아끼기 위해 무료 로컬 모델인 AILY가 먼저 받고, 꼭 필요한 일만 톡방에서 각 AI CLI에 나눠 맡깁니다.
+
+- **웹 대화에서 톡방으로 넘기기**: 웹 대화에서 `@codex …`처럼 부르거나 "맡겨", "위임" 같은 요청을 하면 톡방으로 넘어가 처리됩니다.
+- **역할표 기반 배정 (`float_chat/agent_roles.md`)**: 아래처럼 `@이름: 잘하는 일`을 적어 두면 AILY가 PC에 설치된 AI에게만 범위를 좁혀 일을 넘깁니다.
+- **미검증 Skill 자동 축적·재사용**: 맡긴 일의 완료 결과는 `POST /api/v1/aily/handoff_skill`을 통해 SQLite에 **미검증 Skill**로 자동 저장됩니다. 비슷한 요청이 다시 오면 유료 AI를 다시 부르기 전에 저장된 Skill을 먼저 참고합니다.
+- **사용량 확인 (`📊`) · 세션 이어가기 (`🔗 세션`)**: AI별 실행 횟수·시간·토큰·비용·한도 초과 횟수를 확인하고, 말풍선의 세션 열기 버튼으로 Codex·Claude·Antigravity 기존 세션을 바로 이어갑니다.
+- **실패·결정 대기·전체 완료 알림 & 정기 보고 (`⏰`)**: 승인 대기·보류 문구나 고위험 작업은 자동 위임을 차단하고 사유를 표시합니다. 중지 버튼은 맡긴 AI의 하위 프로세스까지 함께 종료하며(`CREATE_NO_WINDOW`로 콘솔 창 깜빡임 방지), Codex 호출 시 불필요한 다중 에이전트 도구 설명을 줄입니다.
+
+#### 실제 설정 · Skill 재사용 예시
+
+**`float_chat/agent_roles.md` (실제 저장소 파일)**
+
+```markdown
+# AILY 톡방 역할표
+# AILY가 일을 맡길 AI와 지금의 강점입니다. AI마다 잘하는 일이 바뀌면 그 줄의 설명만 고치세요.
+# 쓰지 않을 AI는 줄 앞에 #을 붙이세요(예: #@agy: ...). 설치되지 않은 AI는 적혀 있어도 자동으로 빠집니다.
+# 저장하면 다음 질문부터 바로 적용됩니다. 형식: @이름: 강점
+@codex: 코드·데이터·기존 폴더 조사와 구현
+@claude: 기획·비교 분석·교차 검증
+@agy: 화면·디자인 시안과 웹 조사
+```
+
+**미검증 Skill 저장 → 다음 질문 시 AILY 프롬프트 자동 참조 형식**
+
+```text
+[맡긴 결과·미검증 Skill #12 · Nginx 502 점검 체크리스트]
+1. 업스트림 포트 리스닝 여부 확인 (netstat / ss)
+2. 최근 에러 로그 마지막 50줄 확인
+3. 서비스 재시작 후 /health 200 OK 재확인
+```
+
+### 3단계 · 고급: 모바일 관제 · 화면 조작 · 외부 AI 에이전트 연결
+
+- **모바일 관제 (`📱`)**: Tailscale 사설망 전용 모바일 웹(`mobile_server.py`)에서 톡방 진행 상황을 실시간으로 보고 지시·중지할 수 있습니다.
+- **화면 캡처·자동 조작 (`📸` / `@cu`)**: `📸` 버튼으로 화면을 캡처해 질문하거나 `@cu`로 화면 조작(`ESC` 즉시 중단)을 맡길 수 있습니다.
+- **순정 외부 AI 에이전트 API (`ext_api.py` · 중계 서비스 불필요)**: 별도 제3자 채팅 중계나 클라우드 메일함 폴링 없이, 내 PC의 `float_chat`이 직접 안전한 인바운드 HTTP API(`127.0.0.1:8771`)를 열어 외부 클라우드 에이전트(호스팅 에이전트, 커스텀 봇 등)를 단톡방 멤버로 초대합니다.
+  - **로컬 토큰 인증 (`Bearer`)**: 에이전트별 토큰은 `float_chat/ext_api_tokens.local.json`(Git 제외)에만 저장됩니다.
+  - **무한 루프 원천 차단**: 외부 에이전트가 게시한 메시지는 자동 릴레이나 로컬 명령 큐를 타지 않으며, `@외부에이전트` 멘션 시 로컬 AILY가 대신 답하지 않습니다.
+
+#### `ext_api.py` 실전 연결 예시 (로컬 실행 → `cloudflared` 터널 → 외부 에이전트 호출)
+
+```powershell
+# 1. 외부 에이전트용 Bearer 토큰 발급 (출력된 fc_ext_... 토큰을 안전하게 보관)
+python float_chat\ext_api.py --issue mybot "마이봇"
+
+# 2. 외부 에이전트 API 서버 실행 (로컬 전용 바인딩 127.0.0.1:8771)
+python float_chat\ext_api.py --host 127.0.0.1 --port 8771
+
+# 3. (별도 창) 비용 0원 HTTPS 터널 열기 — 임시 테스트용 Quick Tunnel
+cloudflared tunnel --url http://127.0.0.1:8771
+# 상시 운영 시에는 Cloudflare Named Tunnel로 내 도메인에 연결합니다.
+```
+
+외부 에이전트(또는 스크립트)에서는 발급받은 `Bearer` 토큰으로 아래처럼 바로 읽고 답장할 수 있습니다.
+
+```bash
+# 방 목록 조회
+curl -s https://YOUR-TUNNEL-DOMAIN/api/ext/rooms \
+  -H "Authorization: Bearer fc_ext_YOUR_TOKEN"
+
+# 최근 메시지 조회 (after 이후 새 메시지만 가져오기)
+curl -s "https://YOUR-TUNNEL-DOMAIN/api/ext/rooms/main/messages?limit=30&after=0" \
+  -H "Authorization: Bearer fc_ext_YOUR_TOKEN"
+
+# 에이전트 이름으로 톡방에 답장 게시 ("mentions" 배열은 선택 사항: []면 호출 안 함)
+curl -s -X POST https://YOUR-TUNNEL-DOMAIN/api/ext/rooms/main/messages \
+  -H "Authorization: Bearer fc_ext_YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"content": "@agy 외부 에이전트 연결 확인했습니다!", "mentions": ["agy"]}'
+```
+
+| 메서드 | 경로 | 설명 |
+| --- | --- | --- |
+| `GET` | `/api/ext/health` | API 서버 상태 확인 |
+| `GET` | `/api/ext/rooms` | 톡방 목록 조회 (`Bearer` 인증) |
+| `GET` | `/api/ext/rooms/<room_id>/messages?limit=30&after=0` | 최근 메시지 조회 (`Bearer` 인증) |
+| `POST` | `/api/ext/rooms/<room_id>/messages` | 외부 에이전트 발신자 유지 게시 (`{"content": "...", "mentions": [...]}` 선택) |
+
+최신 변경 이력은 [업데이트 기록 (CHANGELOG.md)](CHANGELOG.md)에서 확인할 수 있습니다.
+
+---
+
+## 자주 묻는 문제
+
+- **Python이 없다고 나옵니다.** PowerShell에서 `winget install Python.Python.3.12`를 실행하세요. 설치가 끝나면 새 창에서 `install.cmd`를 다시 엽니다.
+- **모델이 느립니다.** 다른 앱을 닫고 첫 답변이 끝날 때까지 기다려 보세요. 더 작은 모델을 직접 설정하려면 고급 설명서의 PC 모델 설정을 참고하세요. [고급 설명서](docs/ADVANCED.md)
+- **포트가 이미 사용 중입니다.** 브라우저 작업 공간은 `8765`, 모델 서버는 `8790`, 외부 에이전트 API는 `8771`을 씁니다. 해당 포트를 사용하는 프로그램을 확인해 직접 닫은 뒤 **AILY**를 다시 여세요. 설치 폴더의 `aily_launcher.log`, `aily_model.log`에서 시작 오류를 확인할 수 있습니다.
+- **백신이나 Windows가 경고합니다.** 내려받은 공개본의 출처와 경고에 표시된 파일을 확인하세요. 판단하기 어렵다면 경고 화면과 파일 이름을 공개본 배포처에 문의하세요.
+- **지우고 싶습니다.** PowerShell에서 압축을 푼 폴더로 이동해 `.\install.cmd -Uninstall`을 실행하세요. 다른 위치에 설치했다면 같은 `-InstallDir`를 전달합니다. 해당 설치의 바로가기와 연결된 모델 예약 작업만 정리하고 대화, 설정, 모델은 설치 폴더에 보존합니다.
+
+## 개인정보와 보안
+
+웹 작업 공간과 기본 모델 서버는 내 PC의 `127.0.0.1`에서 열립니다.  
+대화와 문서 색인은 PC에 저장됩니다. AILY에서 사용할 문서 폴더만 추가하세요.  
+외부 AI 연동을 직접 켜면 연동 대상에 선택한 자료가 전달될 수 있습니다. [보안 정책](SECURITY.md)
+
+Mac 게이트웨이, SSH 터널, 환경변수, 고급 설치는 별도 설명서에 있습니다. [고급 설명서](docs/ADVANCED.md)

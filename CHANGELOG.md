@@ -2,6 +2,15 @@
 
 AILY 공개본의 주요 변경 사항을 날짜별로 기록합니다.
 
+## 2026-12-16 (`v0.9.0`)
+
+- **순정 외부 에이전트 API 신설 (`float_chat/ext_api.py`, `d0ccf31`)**: 별도 제3자 중계 서비스 없이 `127.0.0.1:8771`에서 Bearer 토큰 인증 기반 HTTP API(`/api/ext/health`, `/rooms`, `/rooms/<id>/messages`)를 열어 외부 클라우드 에이전트·봇이 `float_chat` 단톡방에 직접 참여할 수 있게 했습니다.
+- **외부 에이전트 발신자 유지·안전한 멘션 파싱 (`float_chat/ext_api.py`, `engine.py`, `app.py`, `test_ext_api.py`)**:
+  - 로컬 AI를 호출하는 외부 에이전트 메시지도 `user`로 덮어쓰지 않고 고유 `sender` ID·표시 이름을 유지하며 전용 `ext_trigger` 큐로 지정된 대상만 실행합니다.
+  - 펜스 코드 블록·인라인 백틱(`` `@codex` ``)과 본문 중간의 설명용 멘션을 무시하고 줄 맨 앞의 명시적 호출 또는 선택적 `"mentions"` 배열만 트리거하며, 외부 API에서 `@ssh`/`@cu` 같은 고권한 타깃 호출을 차단합니다.
+  - SQLite 연결 닫힘 누수를 막고 단위 테스트(`test_ext_api.py`) 5종을 추가했습니다.
+- **글로벌 문서 구조 개편 (`README.md`, `README.ko.md`)**: 영문 기본 `README.md`와 한국어 `README.ko.md`를 분리하고, Mermaid 전체 아키텍처 도식·3단계 기능 계층화·`agent_roles.md`/미검증 Skill 실제 예시·`ext_api.py` + `cloudflared` + `curl` 실전 가이드를 보강했습니다.
+
 ## 2026-12-08
 
 - **톡방 단독 실행 경로 수정 (`float_chat/engine.py`, `float_chat/run_float_chat.pyw`)**: `PYTHONPATH`를 따로 지정하지 않아도 `run_float_chat.bat`, `run_float_chat.pyw`, `test_float_chat.py`가 상위 폴더의 `aily_config.py`를 정상 임포트하도록 수정했습니다.
