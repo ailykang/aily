@@ -418,7 +418,12 @@ class FloatChatEngineV2Tests(unittest.TestCase):
         with patch.object(eng.os, 'name', 'nt'), patch.object(eng.subprocess, 'run') as run:
             run.return_value.returncode = 0
             self.assertTrue(self.engine.cancel_active('m1'))
-        run.assert_called_once_with(['taskkill', '/T', '/F', '/PID', '4321'], capture_output=True, timeout=10)
+        run.assert_called_once_with(
+            ['taskkill', '/T', '/F', '/PID', '4321'],
+            capture_output=True,
+            timeout=10,
+            creationflags=getattr(eng.subprocess, 'CREATE_NO_WINDOW', 0),
+        )
         proc.terminate.assert_not_called()
         with patch.object(eng.os, 'name', 'nt'), patch.object(eng.subprocess, 'run', side_effect=OSError):
             self.assertTrue(self.engine.cancel_active('m1'))

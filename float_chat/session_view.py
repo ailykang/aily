@@ -33,6 +33,17 @@ def readable(line):
                 out.append(f'[{"답" if p["role"] == "assistant" else "요청"}] {text[:2000]}')
         elif p.get('type') in ('function_call', 'custom_tool_call'):
             out.append(f'[도구] {p.get("name")} {str(p.get("arguments") or p.get("input") or "")[:200]}')
+    elif event.get('type') == 'USER_INPUT' and event.get('content'):  # AGY (Antigravity CLI)
+        txt = str(event.get('content')).replace('<USER_REQUEST>', '').replace('</USER_REQUEST>', '').strip()
+        if txt:
+            out.append(f'[요청] {txt[:300]}')
+    elif event.get('source') == 'MODEL':  # AGY (Antigravity CLI)
+        for tc in event.get('tool_calls') or []:
+            if isinstance(tc, dict) and tc.get('name'):
+                out.append(f'[도구] {tc.get("name")} {json.dumps(tc.get("args"), ensure_ascii=False)[:200]}')
+        txt = str(event.get('content') or '').strip()
+        if txt and not txt.startswith('Created At:'):
+            out.append(f'[답] {txt[:2000]}')
     return out
 
 

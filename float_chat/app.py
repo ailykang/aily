@@ -847,6 +847,8 @@ class FloatingChatWindow(QMainWindow):
 
         self._bubbles = {}          # msg_id -> MessageBubble
         self._workers = {}          # msg_id -> QThread
+        self._coalescer = eng.TargetCoalescer()
+        self._last_stale_sweep = 0.0
         self._relay_counts = {}     # msg_id -> current relay depth
         self._meeting_replies = set()
         self._relay_return_to = {}  # ssh msg_id -> caller provider (auto-return SSH output!)
@@ -867,6 +869,10 @@ class FloatingChatWindow(QMainWindow):
         self._build_tray()
         self._start_mobile_server()
         self._refresh_provider_badges()
+        self.engine.cleanup_stale_running(
+            self.room_id, max_age_seconds=0, active_ids=(),
+            note='[앱 재시작으로 이전 실행 상태 정리됨]',
+        )
         self._load_history()
 
         # Poll SQLite every 1.5s for external session logs + mobile commands
@@ -1425,6 +1431,26 @@ class FloatingChatWindow(QMainWindow):
                 self._stop_all()
             elif kind == 'checkin':
                 self._run_proactive_checkin(manual=True)
+        now_t = time.monotonic()
+        if now_t - self._last_stale_sweep >= 30.0:
+            self._last_stale_sweep = now_t
+            try:
+                stale = self.engine.cleanup_stale_running(
+                    self.room_id,
+                    max_age_seconds=90,
+                    active_ids=set(self._workers.keys()),
+                    note='[응답 없이 종료된 실행 상태 자동 정리]',
+                )
+                for mid, _ in stale:
+                    b = self._bubbles.get(mid)
+                    if b and b._running:
+                        b.set_text(
+                            b.body_lbl.text() + '\n\n[응답 없이 종료된 실행 상태 자동 정리]',
+                            meta_suffix='정리됨',
+                            finished=True,
+                        )
+            except Exception:
+                pass
 
     def _start_mobile_server(self):
         if not CONFIG['enable_mobile']:
@@ -1545,19 +1571,32 @@ class FloatingChatWindow(QMainWindow):
     def _stop_all(self):
         self._relay_stopped = True
         self._cu_stop_event.set()
+        self._coalescer.clear_all()
         for mid in list(self._workers.keys()):
             self.engine.cancel_active(mid)
             b = self._bubbles.get(mid)
+            stopped_text = (b.body_lbl.text() if b else '') + '\n\n[사용자 전체 중지]'
+            self.engine.update_message(mid, content=stopped_text.strip(), status='cancelled')
             if b:
-                b.set_text(b.body_lbl.text() + '\n\n[사용자 전체 중지]', meta_suffix='중지됨', finished=True)
+                b.set_text(stopped_text.strip(), meta_suffix='중지됨', finished=True)
+        for mid, _ in self.engine.cleanup_stale_running(
+            self.room_id, max_age_seconds=0, active_ids=(),
+            note='[사용자 전체 중지로 정리됨]',
+        ):
+            b = self._bubbles.get(mid)
+            if b and b._running:
+                b.set_text(b.body_lbl.text() + '\n\n[사용자 전체 중지로 정리됨]', meta_suffix='중지됨', finished=True)
 
     def _cancel_msg(self, msg_id):
         if isinstance(self._workers.get(msg_id), ComputerUseWorker):
             self._cu_stop_event.set()
         self.engine.cancel_active(msg_id)
+        self._coalescer.clear_active_by_msg(msg_id)
         b = self._bubbles.get(msg_id)
+        stopped_text = (b.body_lbl.text() if b else '') + '\n\n[사용자 중지]'
+        self.engine.update_message(msg_id, content=stopped_text.strip(), status='cancelled')
         if b:
-            b.set_text(b.body_lbl.text() + '\n\n[사용자 중지]', meta_suffix='중지됨', finished=True)
+            b.set_text(stopped_text.strip(), meta_suffix='중지됨', finished=True)
 
     def _capture_screen_hidden(self):
         """Temporarily make floating window transparent, capture primary screen to PNG, then restore."""
@@ -1689,9 +1728,27 @@ class FloatingChatWindow(QMainWindow):
             ))
             return
 
+        # 같은 에이전트가 이미 실행 중이면 중복 '실행 중' 말풍선을 쌓지 않고 대기 요청 1건으로 합친다.
+        if target in (*eng.CLI_PROVIDERS, 'aily') and self._coalescer.is_active(target):
+            _, pending_n = self._coalescer.enqueue_pending(
+                target,
+                prompt,
+                relay_depth=relay_depth,
+                return_to=return_to,
+                image_path=image_path,
+                from_aily=from_aily,
+                requested_by=requested_by,
+            )
+            active_mid = self._coalescer.active_msg_id(target)
+            bubble = self._bubbles.get(active_mid) if active_mid else None
+            if bubble:
+                bubble.set_status_note(f'대기 요청 {pending_n}건 합침 · 현재 작업 완료 후 1회 이어서 실행')
+            return
+
         if target == 'aily':
             mdl = models.get('aily') or 'auto'
             placeholder = self.engine.add_message(self.room_id, 'aily', 'assistant', '응답 대기 중...', status='streaming')
+            self._coalescer.mark_active('aily', placeholder['id'])
             self._relay_counts[placeholder['id']] = relay_depth
             if meeting_context:
                 self._meeting_replies.add(placeholder['id'])
@@ -1753,6 +1810,7 @@ class FloatingChatWindow(QMainWindow):
                 self.room_id, target, 'assistant',
                 f'{eng.PROVIDER_LABELS[target]} 실행 중...', status='running',
             )
+            self._coalescer.mark_active(target, placeholder['id'])
             self._relay_counts[placeholder['id']] = relay_depth
             if from_aily and space != 'personal':
                 self._aily_tasks[placeholder['id']] = prompt
@@ -1897,6 +1955,23 @@ class FloatingChatWindow(QMainWindow):
         w = self._workers.pop(msg_id, None)
         if w is not None:
             w.deleteLater()
+        target = self._coalescer.clear_active_by_msg(msg_id)
+        if target and not self._relay_stopped:
+            queued = self._coalescer.pop_pending(target)
+            if queued:
+                meta = queued.get('meta') or {}
+                QTimer.singleShot(
+                    0,
+                    lambda t=target, p=queued['prompt'], m=meta: self._dispatch_target(
+                        t,
+                        p,
+                        relay_depth=m.get('relay_depth', 0),
+                        return_to=m.get('return_to'),
+                        image_path=m.get('image_path'),
+                        from_aily=m.get('from_aily', False),
+                        requested_by=m.get('requested_by'),
+                    ),
+                )
 
     def closeEvent(self, event):
         if self.tray.isVisible():

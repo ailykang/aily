@@ -100,7 +100,7 @@ EXEC_MODES = {
 }
 SESSION_LAST = '__LAST__'
 
-CLI_TIMEOUT_SECONDS = 0   # 0 = 무제한 (사용자가 [■ 중지]로 직접 중단)
+CLI_TIMEOUT_SECONDS = int(os.environ.get('FLOAT_CHAT_CLI_TIMEOUT', '900'))   # 기본 15분 안전 상한 (0 = 무제한)
 SSH_TIMEOUT_SECONDS = 0   # 0 = 무제한 (사용자가 [■ 중지]로 직접 중단)
 MAX_OUTPUT_CHARS = 32000
 MAX_CONTEXT_MESSAGES = 8
@@ -239,6 +239,60 @@ _INLINE_CODE_RE = re.compile(r'`[^`\r\n]+`')
 _EXT_LEADING_LINE_RE = re.compile(
     r'^(?:(?:[-•*>]|\d{1,2}[.)])\s*)?((?:@[A-Za-z가-힣0-9_-]+(?:[,:]|\s|$)\s*)+)'
 )
+# 자연어 이름 호출(멘션 기호 @ 없이 줄 맨 앞에서 부를 때) — 모호한 일반 단어('로컬','화면','전체' 등)는 제외
+_NAME_CALLOUT_ALIASES = {
+    'aily': 'aily',
+    '에일리': 'aily',
+    'codex': 'codex',
+    '코덱스': 'codex',
+    'claude': 'claude',
+    '클로드': 'claude',
+    'agy': 'agy',
+    'antigravity': 'agy',
+    '안티그래비티': 'agy',
+}
+_CALLOUT_SUFFIX_RE = r'(?:님|씨|아|야|에게|한테|한테도|은|는|이|가|도)?'
+
+
+def _extract_leading_name_callouts(text, allowed=PROVIDERS):
+    """Extract agent names spoken at the start of a message without '@'.
+
+    Returns (local_targets, ext_only, remainder).
+    Only matches leading vocatives/addressing so ordinary mid-sentence mentions
+    never wake agents accidentally.
+    """
+    raw = (text or '').strip()
+    if not raw:
+        return [], False, ''
+    all_names = sorted(
+        set(_NAME_CALLOUT_ALIASES.keys()) | set(_EXT_MENTIONS),
+        key=len,
+        reverse=True,
+    )
+    if not all_names:
+        return [], False, raw
+    name_alt = '|'.join(re.escape(n) for n in all_names)
+    token_re = re.compile(
+        rf'^(?:[-•*>]\s*)?({name_alt}){_CALLOUT_SUFFIX_RE}(?:[,:·]|\s+|$)\s*',
+        re.I,
+    )
+    rest = raw
+    targets = []
+    ext_hit = False
+    while rest:
+        m = token_re.match(rest)
+        if not m:
+            break
+        key = m.group(1).casefold()
+        if key in _EXT_MENTIONS:
+            ext_hit = True
+        else:
+            mapped = _NAME_CALLOUT_ALIASES.get(key)
+            if mapped and mapped in allowed and mapped not in targets:
+                targets.append(mapped)
+        rest = rest[m.end():].lstrip()
+    cleaned = rest.strip() or raw
+    return targets, (ext_hit and not targets), cleaned
 
 
 def strip_code_spans(text):
@@ -249,12 +303,14 @@ def strip_code_spans(text):
     return _INLINE_CODE_RE.sub('', _FENCED_CODE_RE.sub('', raw))
 
 
-def _resolve_mention_target(tok, allowed=ALL_TARGETS):
+def _resolve_mention_target(tok, allowed=ALL_TARGETS, expand_all=True):
     low = (tok or '').lstrip('@').strip().casefold()
     if not low or low in _EXT_MENTIONS:
         return []
     mapped = MENTION_ALIASES.get(low)
     if mapped == 'all':
+        if not expand_all:
+            return ['aily'] if 'aily' in allowed else []
         return [p for p in PROVIDERS if p in allowed]
     if mapped and mapped in allowed:
         return [mapped]
@@ -265,7 +321,8 @@ def parse_mentions(text, default_target='aily'):
     raw = (text or '').strip()
     if not raw:
         return [], ''
-    tokens = re.findall(r'@([A-Za-z가-힣0-9_-]+)', strip_code_spans(raw))
+    stripped = strip_code_spans(raw)
+    tokens = re.findall(r'@([A-Za-z가-힣0-9_-]+)', stripped)
     targets = []
     ext_only = False
     for tok in tokens:
@@ -276,6 +333,12 @@ def parse_mentions(text, default_target='aily'):
         for mapped in _resolve_mention_target(tok, allowed=ALL_TARGETS):
             if mapped not in targets:
                 targets.append(mapped)
+    if not targets and not ext_only and not tokens:
+        named_targets, named_ext_only, named_cleaned = _extract_leading_name_callouts(stripped, allowed=ALL_TARGETS)
+        if named_targets:
+            return named_targets, named_cleaned
+        if named_ext_only:
+            return [], raw
     if not targets and not ext_only:
         t = default_target if default_target in ALL_TARGETS else 'aily'
         targets = [t]
@@ -290,17 +353,22 @@ def parse_external_mentions(text, explicit_mentions=None):
 
     - If explicit_mentions is provided (list/tuple), only those valid local targets are returned.
     - Otherwise, strips fenced/inline code spans and only matches leading @mentions at line start,
-      ignoring explanatory mentions mid-sentence and blocking privileged targets (ssh, cu).
+      blocking privileged targets (ssh, cu). External '@all' routes to 'aily' (single triage)
+      unless specific local targets are also explicitly addressed, preventing agent storms.
+    - If no leading @mention is present at all, checks line 1 for a leading local agent name callout
+      while still ignoring mid-sentence mentions.
     """
     targets = []
     if explicit_mentions is not None:
         for item in explicit_mentions:
-            for mapped in _resolve_mention_target(str(item), allowed=PROVIDERS):
+            for mapped in _resolve_mention_target(str(item), allowed=PROVIDERS, expand_all=False):
                 if mapped not in targets:
                     targets.append(mapped)
         return targets
 
     scan = strip_code_spans(text or '')
+    saw_all = False
+    saw_any_at = False
     for line in scan.splitlines():
         line_s = line.strip()
         if not line_s:
@@ -309,10 +377,93 @@ def parse_external_mentions(text, explicit_mentions=None):
         if not m:
             continue
         for tok in re.findall(r'@([A-Za-z가-힣0-9_-]+)', m.group(1)):
-            for mapped in _resolve_mention_target(tok, allowed=PROVIDERS):
+            saw_any_at = True
+            low = tok.casefold()
+            if MENTION_ALIASES.get(low) == 'all':
+                saw_all = True
+                continue
+            for mapped in _resolve_mention_target(tok, allowed=PROVIDERS, expand_all=False):
                 if mapped not in targets:
                     targets.append(mapped)
+    if saw_all and not targets:
+        return ['aily']
+    if not targets and not saw_any_at:
+        first_line = next((ln.strip() for ln in scan.splitlines() if ln.strip()), '')
+        named_targets, _, _ = _extract_leading_name_callouts(first_line, allowed=PROVIDERS)
+        return named_targets
     return targets
+
+
+class TargetCoalescer:
+    """Per-target active/pending tracker that merges duplicate triggers while an agent is busy."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._active = {}     # target -> msg_id
+        self._msg_target = {} # msg_id -> target
+        self._pending = {}    # target -> {'prompts': [...], 'norms': set(), 'meta': {...}, 'count': int}
+
+    def is_active(self, target):
+        with self._lock:
+            return target in self._active
+
+    def active_msg_id(self, target):
+        with self._lock:
+            return self._active.get(target)
+
+    def mark_active(self, target, msg_id):
+        with self._lock:
+            self._active[target] = msg_id
+            self._msg_target[msg_id] = target
+
+    def clear_active_by_msg(self, msg_id):
+        with self._lock:
+            target = self._msg_target.pop(msg_id, None)
+            if target and self._active.get(target) == msg_id:
+                self._active.pop(target, None)
+            return target
+
+    def enqueue_pending(self, target, prompt, **meta):
+        norm = ' '.join((prompt or '').split())
+        with self._lock:
+            slot = self._pending.get(target)
+            if slot is None:
+                self._pending[target] = {
+                    'prompts': [prompt],
+                    'norms': {norm},
+                    'meta': dict(meta),
+                    'count': 1,
+                }
+                return 'queued', 1
+            if norm in slot['norms']:
+                return 'deduped', slot['count']
+            slot['prompts'].append(prompt)
+            slot['norms'].add(norm)
+            slot['count'] += 1
+            for k, v in meta.items():
+                if v is not None:
+                    slot['meta'][k] = v
+            return 'merged', slot['count']
+
+    def pop_pending(self, target):
+        with self._lock:
+            slot = self._pending.pop(target, None)
+        if not slot:
+            return None
+        prompts = slot['prompts']
+        if len(prompts) == 1:
+            merged_prompt = prompts[0]
+        else:
+            merged_prompt = prompts[0] + '\n\n' + '\n\n'.join(
+                f'---\n[추가 요청 {i + 1}]\n{p}' for i, p in enumerate(prompts[1:], start=1)
+            )
+        return {'prompt': merged_prompt, 'count': slot['count'], 'meta': slot['meta']}
+
+    def clear_all(self):
+        with self._lock:
+            self._pending.clear()
+            self._active.clear()
+            self._msg_target.clear()
 
 
 AILY_RISKY = re.compile(
@@ -410,6 +561,7 @@ def session_log_path(provider, session_id, home=None):
     base, pattern = {
         'claude': (home / '.claude' / 'projects', f'*/{session_id}.jsonl'),
         'codex': (home / '.codex' / 'sessions', f'**/rollout-*{session_id}.jsonl'),
+        'agy': (home / '.gemini' / 'antigravity-cli' / 'brain', f'{session_id}/.system_generated/logs/transcript.jsonl'),
     }.get(provider, (None, None))
     if not base or not session_id or not base.is_dir():
         return None
@@ -1217,6 +1369,37 @@ class FloatChatEngine:
                 (room_id, time.time() - within_hours * 3600),
             ).fetchone()[0]
 
+    def cleanup_stale_running(self, room_id=None, max_age_seconds=0, active_ids=(),
+                              note='[이전 실행이 종료되어 상태 정리됨]', now=None):
+        """Mark orphaned running/streaming messages as stopped so '실행 중...' never stays stuck."""
+        cutoff = (time.time() if now is None else now) - max(0, max_age_seconds)
+        active_set = set(active_ids or ())
+        cleaned = []
+        with self._db() as c:
+            if room_id:
+                rows = c.execute(
+                    "SELECT id, room_id, content FROM messages "
+                    "WHERE room_id=? AND status IN ('running','streaming') AND created<=?",
+                    (room_id, cutoff),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT id, room_id, content FROM messages "
+                    "WHERE status IN ('running','streaming') AND created<=?",
+                    (cutoff,),
+                ).fetchall()
+            for r in rows:
+                if r['id'] in active_set:
+                    continue
+                old = (r['content'] or '').strip()
+                new_content = f'{old}\n\n{note}' if old and note not in old else (old or note)
+                c.execute(
+                    "UPDATE messages SET status='stopped', content=? WHERE id=?",
+                    (new_content, r['id']),
+                )
+                cleaned.append((r['id'], r['room_id']))
+        return cleaned
+
     def automatic_report(self, room_id, interval_minutes, now=None, *, include_excerpt=True):
         now = time.time() if now is None else now
         with self._db() as c:
@@ -1521,11 +1704,47 @@ class FloatChatEngine:
         usage = {}
         event_error = ''
         terminal_failure = False
+        local_codex_end = False
+        local_turn_end = False
+        last_codex_message = ''
+
+        def _is_real_popen(p):
+            return type(p).__name__ == 'Popen' and isinstance(getattr(p, 'pid', None), int)
+
+        def _kill_proc_tree(p):
+            if os.name == 'nt' and _is_real_popen(p):
+                try:
+                    subprocess.run(
+                        ['taskkill', '/T', '/F', '/PID', str(p.pid)],
+                        capture_output=True,
+                        timeout=10,
+                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                    )
+                except Exception:
+                    pass
+            try:
+                p.kill()
+            except OSError:
+                pass
+            for stream in (getattr(p, 'stdout', None), getattr(p, 'stderr', None)):
+                try:
+                    if stream:
+                        stream.close()
+                except Exception:
+                    pass
 
         def observe_event(event):
-            nonlocal event_error, terminal_failure
+            nonlocal event_error, terminal_failure, local_codex_end, local_turn_end, last_codex_message
             usage.update(parse_cli_usage(provider, event))
             etype = event.get('type')
+            if provider == 'codex' and not ssh_host:
+                if etype in ('turn.completed', 'turn.failed'):
+                    local_codex_end = True
+                    local_turn_end = True
+                elif etype == 'item.completed':
+                    item = event.get('item')
+                    if isinstance(item, dict) and item.get('type') == 'agent_message' and item.get('text'):
+                        last_codex_message = str(item['text'])
             if provider == 'codex' and etype in ('turn.failed', 'error'):
                 error = event.get('error') if etype == 'turn.failed' else event
                 if isinstance(error, dict):
@@ -1537,6 +1756,8 @@ class FloatChatEngine:
                     if isinstance(rate, dict) and rate.get('status') == 'rejected':
                         event_error = 'rate limit (rejected)'
                 elif etype == 'result':
+                    if not ssh_host:
+                        local_turn_end = True
                     terminal_failure = event.get('is_error') is True or str(event.get('subtype', '')).startswith('error_')
                     errors = event.get('errors')
                     if terminal_failure and isinstance(errors, list):
@@ -1544,6 +1765,8 @@ class FloatChatEngine:
                         if details:
                             event_error = '\n'.join(filter(None, (event_error, details)))
             elif provider == 'agy' and event.get('event') == 'result':
+                if not ssh_host:
+                    local_turn_end = True
                 result = event.get('result')
                 if isinstance(result, dict) and result.get('status') not in (None, 'SUCCESS'):
                     terminal_failure = True
@@ -1552,6 +1775,8 @@ class FloatChatEngine:
         def finish(rc, sid, out, err=''):
             failed = rc != 0 or terminal_failure
             output = out
+            if local_codex_end and not failed and last_codex_message:
+                output = redact(last_codex_message[:MAX_OUTPUT_CHARS]).strip()
             detail = redact(str(event_error))[:MAX_OUTPUT_CHARS] if failed else ''
             if detail and detail not in output:
                 output = f'{output}\n\n{detail}' if output else detail
@@ -1693,10 +1918,7 @@ class FloatChatEngine:
                 nonlocal timed_out
                 if proc.poll() is None:
                     timed_out = True
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                    _kill_proc_tree(proc)
 
             timer = None
             if CLI_TIMEOUT_SECONDS and CLI_TIMEOUT_SECONDS > 0:
@@ -1722,16 +1944,41 @@ class FloatChatEngine:
                                 on_chunk(redact(''.join(text_parts)[:MAX_OUTPUT_CHARS]))
                         elif note and on_status:
                             on_status(note)
-                proc.wait(timeout=10)
+                        if local_turn_end:
+                            try:
+                                proc.stdout.close()
+                            except Exception:
+                                pass
+                            break
+                try:
+                    proc.wait(timeout=1 if local_turn_end else 10)
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    if not local_turn_end:
+                        raise
+                    rc = 1 if terminal_failure else 0
+                    def _reap_finished(p=proc, prov=provider):
+                        if prov == 'codex' or not _is_real_popen(p):
+                            try:
+                                p.wait()
+                            except Exception:
+                                pass
+                            return
+                        try:
+                            p.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            _kill_proc_tree(p)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_reap_finished, daemon=True).start()
             finally:
                 if timer is not None:
                     timer.cancel()
-                t_in.join(timeout=2)
-                t_err.join(timeout=2)
+                t_in.join(timeout=0.1 if local_turn_end else 2)
+                t_err.join(timeout=0.1 if local_turn_end else 2)
                 with self._lock:
                     self._active_procs.pop(msg_id, None)
 
-            rc = proc.returncode
             err = redact(''.join(stderr_buf)[:MAX_OUTPUT_CHARS]).strip()
             out = redact((final_override if final_override is not None else ''.join(text_parts))[:MAX_OUTPUT_CHARS]).strip()
             if timed_out:
