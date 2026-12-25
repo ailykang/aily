@@ -38,6 +38,7 @@ MOBILE_HTML = r"""<!DOCTYPE html>
   body { background: #0f172a; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif; height: 100dvh; display: flex; flex-direction: column; }
   header { background: #1e293b; border-bottom: 1px solid #334155; padding: 10px 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   header h1 { font-size: 15px; font-weight: 700; flex: 1; color: #f8fafc; }
+  #roomSel { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 8px; padding: 6px 8px; font-size: 12px; max-width: 46%; }
   .hbtn { background: #334155; color: #f1f5f9; border: 1px solid #475569; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; }
   .hbtn.stop { background: #991b1b; border-color: #dc2626; }
   .hbtn.report { background: #0f766e; border-color: #14b8a6; }
@@ -59,8 +60,9 @@ MOBILE_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <h1>💬 멀티 AI 톡방</h1>
+  <select id="roomSel" onchange="changeRoom()"></select>
   <button class="hbtn report" onclick="triggerReport()">📋 중간보고</button>
-  <button class="hbtn stop" onclick="stopAll()">■ 중지</button>
+  <button class="hbtn stop" onclick="stopAll()">■ 이 방 중지</button>
 </header>
 <div id="feed"></div>
 <div class="bar">
@@ -85,12 +87,33 @@ const LABELS = { user:'나', aily:'AILY (로컬)', codex:'Codex', claude:'Claude
 const qsToken = new URLSearchParams(location.search).get('token');
 if (qsToken) localStorage.setItem('fc_token', qsToken);
 const TOKEN = qsToken || localStorage.getItem('fc_token') || '';
+let ROOM = localStorage.getItem('fc_room') || 'main';
 let lastSig = '';
 let stickBottom = true;
 const feed = document.getElementById('feed');
 feed.addEventListener('scroll', () => { stickBottom = (feed.scrollHeight - feed.scrollTop - feed.clientHeight) < 60; });
 
 function hdrs() { return { 'Content-Type': 'application/json', 'X-Float-Token': TOKEN }; }
+function roomQs() { return 'room_id=' + encodeURIComponent(ROOM); }
+async function loadRooms() {
+  try {
+    const r = await fetch('/api/rooms', { headers: hdrs() });
+    if (!r.ok) return;
+    const data = await r.json();
+    const rooms = data.rooms || [];
+    const sel = document.getElementById('roomSel');
+    sel.innerHTML = rooms.map(rm => `<option value="${esc(rm.id)}">${esc(rm.name || rm.id)}</option>`).join('');
+    if (![...sel.options].some(o => o.value === ROOM)) ROOM = (rooms[0] && rooms[0].id) || 'main';
+    sel.value = ROOM;
+    localStorage.setItem('fc_room', ROOM);
+  } catch (e) {}
+}
+function changeRoom() {
+  ROOM = document.getElementById('roomSel').value || 'main';
+  localStorage.setItem('fc_room', ROOM);
+  lastSig = '';
+  poll();
+}
 function addTag(t) {
   const el = document.getElementById('txt');
   if (!el.value.includes(t + ' ')) el.value = t + ' ' + el.value;
@@ -105,7 +128,7 @@ function esc(s) {
 }
 async function poll() {
   try {
-    const r = await fetch('/api/messages', { headers: hdrs() });
+    const r = await fetch('/api/messages?' + roomQs(), { headers: hdrs() });
     if (!r.ok) { document.getElementById('status').textContent = '인증 오류 (' + r.status + ')'; return; }
     const data = await r.json();
     const msgs = data.messages || [];
@@ -131,19 +154,21 @@ async function sendMsg() {
   if (!text) return;
   el.value = '';
   stickBottom = true;
-  await fetch('/api/send', { method: 'POST', headers: hdrs(), body: JSON.stringify({ text }) });
+  await fetch('/api/send', { method: 'POST', headers: hdrs(), body: JSON.stringify({ text, room_id: ROOM }) });
   setTimeout(poll, 250);
 }
 async function stopAll() {
-  await fetch('/api/stop', { method: 'POST', headers: hdrs(), body: '{}' });
+  await fetch('/api/stop', { method: 'POST', headers: hdrs(), body: JSON.stringify({ room_id: ROOM }) });
   setTimeout(poll, 250);
 }
 async function triggerReport() {
-  await fetch('/api/checkin', { method: 'POST', headers: hdrs(), body: '{}' });
+  await fetch('/api/checkin', { method: 'POST', headers: hdrs(), body: JSON.stringify({ room_id: ROOM }) });
   setTimeout(poll, 300);
 }
+loadRooms();
 poll();
 setInterval(poll, 1500);
+setInterval(loadRooms, 5000);
 </script>
 </body>
 </html>
@@ -209,6 +234,19 @@ class MobileWebServer:
                 except ValueError:
                     return {}
 
+            def _room_id(self, body=None):
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                cand = ''
+                if body and isinstance(body, dict):
+                    cand = str(body.get('room_id') or '').strip()
+                if not cand:
+                    cand = str((qs.get('room_id') or [''])[0]).strip()
+                room_id = cand or srv.room_id or 'main'
+                if not srv.engine.get_room(room_id):
+                    return None
+                return room_id
+
             def do_GET(self):
                 if not self._is_authed():
                     return self._reply_json(401, {'error': 'unauthorized'})
@@ -223,9 +261,19 @@ class MobileWebServer:
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                if path == '/api/rooms':
+                    rooms = [
+                        {'id': r['id'], 'name': r.get('name') or r['id'], 'workdir': r.get('workdir') or ''}
+                        for r in srv.engine.get_rooms()
+                    ]
+                    rooms.sort(key=lambda r: (r['id'] != 'main', r['name'], r['id']))
+                    return self._reply_json(200, {'ok': True, 'rooms': rooms})
                 if path == '/api/messages':
-                    msgs = srv.engine.list_messages(srv.room_id, limit=80)
-                    return self._reply_json(200, {'ok': True, 'messages': msgs})
+                    room_id = self._room_id()
+                    if not room_id:
+                        return self._reply_json(404, {'error': 'room_not_found'})
+                    msgs = srv.engine.list_messages(room_id, limit=80)
+                    return self._reply_json(200, {'ok': True, 'room_id': room_id, 'messages': msgs})
                 if path == '/api/health':
                     return self._reply_json(200, {'ok': True, 'host': srv.host, 'port': srv.port})
                 return self._reply_json(404, {'error': 'not found'})
@@ -235,26 +283,29 @@ class MobileWebServer:
                     return self._reply_json(401, {'error': 'unauthorized'})
                 path = urllib.parse.urlparse(self.path).path
                 body = self._read_json()
+                room_id = self._room_id(body)
+                if path in ('/api/send', '/api/stop', '/api/checkin', '/api/post') and not room_id:
+                    return self._reply_json(404, {'error': 'room_not_found'})
                 if path == '/api/send':
                     txt = str(body.get('text') or '').strip()
                     if not txt:
                         return self._reply_json(400, {'error': 'empty text'})
-                    cid = srv.engine.enqueue_command(srv.room_id, 'send', txt)
-                    return self._reply_json(200, {'ok': True, 'id': cid})
+                    cid = srv.engine.enqueue_command(room_id, 'send', txt)
+                    return self._reply_json(200, {'ok': True, 'id': cid, 'room_id': room_id})
                 if path == '/api/stop':
-                    cid = srv.engine.enqueue_command(srv.room_id, 'stop_all', '')
-                    return self._reply_json(200, {'ok': True, 'id': cid})
+                    cid = srv.engine.enqueue_command(room_id, 'stop_all', '')
+                    return self._reply_json(200, {'ok': True, 'id': cid, 'room_id': room_id})
                 if path == '/api/checkin':
-                    cid = srv.engine.enqueue_command(srv.room_id, 'checkin', '')
-                    return self._reply_json(200, {'ok': True, 'id': cid})
+                    cid = srv.engine.enqueue_command(room_id, 'checkin', '')
+                    return self._reply_json(200, {'ok': True, 'id': cid, 'room_id': room_id})
                 if path == '/api/post':
                     # External monitor/cron proactive alert push
                     sender = str(body.get('sender') or 'system')
                     content = str(body.get('content') or '').strip()
                     if not content:
                         return self._reply_json(400, {'error': 'empty content'})
-                    m = srv.engine.add_message(srv.room_id, sender, 'assistant', content, status='done')
-                    return self._reply_json(200, {'ok': True, 'message_id': m['id']})
+                    m = srv.engine.add_message(room_id, sender, 'assistant', content, status='done')
+                    return self._reply_json(200, {'ok': True, 'message_id': m['id'], 'room_id': room_id})
                 return self._reply_json(404, {'error': 'not found'})
 
         return Handler

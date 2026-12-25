@@ -227,6 +227,21 @@ def validate_workdir(raw_dir):
     return wd
 
 
+ROOM_ID_RE = re.compile(r'^[a-z][a-z0-9_-]{0,31}$')
+
+
+def normalize_room_id(raw_id, fallback_name=''):
+    text = str(raw_id or '').strip().lower()
+    if not text:
+        slug = re.sub(r'[^a-z0-9]+', '-', str(fallback_name or '').strip().lower()).strip('-')
+        text = slug[:32]
+        if not ROOM_ID_RE.match(text or ''):
+            text = 'room-' + secrets.token_hex(3)
+    if not ROOM_ID_RE.match(text or ''):
+        raise ValueError('방 ID는 영문 소문자로 시작하고 영문·숫자·_- 만 32자까지 됩니다.')
+    return text
+
+
 def list_ssh_hosts():
     host, user = CONFIG['ssh_host'], CONFIG['ssh_user']
     if not host:
@@ -464,6 +479,19 @@ class TargetCoalescer:
             self._pending.clear()
             self._active.clear()
             self._msg_target.clear()
+
+    def clear_prefix(self, prefix):
+        """Drop active/pending slots whose coalescer key starts with prefix (room isolation)."""
+        prefix = str(prefix or '')
+        if not prefix:
+            return
+        with self._lock:
+            for key in [k for k in list(self._pending) if str(k).startswith(prefix)]:
+                self._pending.pop(key, None)
+            for key in [k for k in list(self._active) if str(k).startswith(prefix)]:
+                mid = self._active.pop(key, None)
+                if mid is not None:
+                    self._msg_target.pop(mid, None)
 
 
 AILY_RISKY = re.compile(
@@ -1229,6 +1257,50 @@ class FloatChatEngine:
         with self._db() as c:
             return [dict(r) for r in c.execute('SELECT * FROM rooms ORDER BY updated DESC').fetchall()]
 
+    def get_room(self, room_id):
+        with self._db() as c:
+            row = c.execute('SELECT * FROM rooms WHERE id=?', (room_id,)).fetchone()
+            return dict(row) if row else None
+
+    def room_profile(self, room_id):
+        room = self.get_room(room_id) or {}
+        return {
+            'id': room.get('id') or room_id,
+            'name': room.get('name') or room_id,
+            'workdir': room.get('workdir') or '',
+            'owner': self.get_setting(room_id, 'owner', ''),
+            'collaborators': self.get_setting(room_id, 'collaborators', ''),
+            'purpose': self.get_setting(room_id, 'purpose', ''),
+        }
+
+    def set_room_profile(self, room_id, *, owner=None, collaborators=None, purpose=None):
+        if not self.get_room(room_id):
+            raise ValueError(f'없는 방입니다: {room_id}')
+        if owner is not None:
+            self.set_setting(room_id, 'owner', owner)
+        if collaborators is not None:
+            self.set_setting(room_id, 'collaborators', collaborators)
+        if purpose is not None:
+            self.set_setting(room_id, 'purpose', purpose)
+        return self.room_profile(room_id)
+
+    def create_room(self, name, workdir=None, room_id=None, owner='', collaborators='', purpose=''):
+        title = str(name or '').strip()
+        if not title:
+            raise ValueError('방 이름을 입력하세요.')
+        rid = normalize_room_id(room_id, title)
+        if self.get_room(rid):
+            raise ValueError(f'이미 있는 방입니다: {rid}')
+        wd = validate_workdir(workdir or str(DEFAULT_WORKDIR if DEFAULT_WORKDIR.is_dir() else Path.home()))
+        now = time.time()
+        with self._db() as c:
+            c.execute(
+                'INSERT INTO rooms(id, name, workdir, created, updated) VALUES(?,?,?,?,?)',
+                (rid, title, str(wd), now, now),
+            )
+        self.set_room_profile(rid, owner=owner, collaborators=collaborators, purpose=purpose)
+        return self.room_profile(rid)
+
     def update_room_workdir(self, room_id, raw_workdir):
         wd = validate_workdir(raw_workdir)
         now = time.time()
@@ -1424,6 +1496,19 @@ class FloatChatEngine:
                     lines.append(f"최근 에이전트 보고 발췌 ({PROVIDER_LABELS[reply['sender']]}): {excerpt[:220]}")
                     break
         return '\n'.join(lines)
+
+    def get_message(self, msg_id):
+        with self._db() as c:
+            row = c.execute('SELECT * FROM messages WHERE id=?', (msg_id,)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        try:
+            item['meta'] = json.loads(item.pop('meta_json') or '{}')
+        except ValueError:
+            item['meta'] = {}
+            item.pop('meta_json', None)
+        return item
 
     def list_messages(self, room_id, limit=120, *, sender=None):
         query = 'SELECT * FROM messages WHERE room_id=?'

@@ -101,6 +101,7 @@ To uninstall shortcuts and model tasks while preserving your chats, config, and 
 ### Tier 2 · Talk Room Orchestration (`float_chat`)
 
 - **Web-to-Talkroom Handoff**: Explicit `@codex` / `@claude` / `@agy` mentions or delegation requests move cleanly into the multi-AI talk room.
+- **Multiple work rooms**: Create and switch rooms from the desktop or mobile console. Startup selects `main`. Messages, sessions, queues, and Stop stay in the originating room.
 - **Editable Role Routing (`float_chat/agent_roles.md`)**: Map each CLI's strengths in plain text; uninstalled CLIs are skipped automatically.
 - **Reusable Unverified Skills**: Completed delegations are saved via `POST /api/v1/aily/handoff_skill` as **unverified Skills** and automatically consulted on future similar questions before re-invoking paid CLIs.
 - **Usage Dashboard (`📊`) & Session Resume (`🔗`)**: Track today / 7-day runs, latency, tokens, cost, and quota hits per CLI, and open or resume native CLI sessions directly from message bubbles.
@@ -132,7 +133,7 @@ To uninstall shortcuts and model tasks while preserving your chats, config, and 
 - **Mobile Control (`📱`)**: Monitor live output, send messages, or stop runs from your phone over a private Tailscale network (`float_chat/mobile_server.py`).
 - **Screen Capture & Computer Use (`📸` / `@cu`)**: Attach a screenshot to a question or delegate guarded screen actions (press `ESC` anytime to abort).
 - **Native External Agent API (`float_chat/ext_api.py`, Zero Relay)**: Expose a lightweight Bearer-authenticated HTTP API on `127.0.0.1:8771` so external cloud agents or custom bots can read rooms and post replies directly into `float_chat`.
-  - **Local Token Store**: Issued Bearer tokens stay only in `float_chat/ext_api_tokens.local.json` (git-ignored).
+  - **Local Token Store**: Issued Bearer tokens stay only in `float_chat/ext_api_tokens.local.json` (git-ignored). Tokens without a `rooms` list can access `main` only.
   - **Identity Preservation & Safe Mention Routing**: External posts always keep their own `sender` ID and display name (never overwritten as `user`). Only explicit leading mentions (or an optional `"mentions": ["agy"]` array) trigger local agents; inline/fenced code spans, mid-sentence mentions, and privileged `@ssh`/`@cu` targets are ignored to prevent unintended wake-ups or loops.
 
 #### Practical `ext_api.py` Setup (`127.0.0.1:8771` + `cloudflared` + `curl`)

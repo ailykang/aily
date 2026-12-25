@@ -51,19 +51,48 @@ def load_tokens(tokens_file=None):
         return {}
 
 
-def issue_token(agent_id, display_name, tokens_file=None):
+DEFAULT_TOKEN_ROOMS = ("main",)
+
+
+def issue_token(agent_id, display_name, tokens_file=None, rooms=None):
     """Create or rotate a Bearer token for an external agent."""
     path = Path(tokens_file) if tokens_file else DEFAULT_TOKENS_FILE
     tokens = load_tokens(path)
     token = "fc_ext_" + secrets.token_urlsafe(32)
-    tokens[agent_id] = {
+    entry = {
         "agent_id": agent_id,
         "name": display_name,
         "token": token,
         "created_at": time.time(),
     }
+    if rooms is not None:
+        entry["rooms"] = rooms
+    tokens[agent_id] = entry
     path.write_text(json.dumps(tokens, ensure_ascii=False, indent=2), encoding="utf-8")
     return token
+
+
+def agent_rooms(agent):
+    """None means every room. Missing rooms keeps existing tokens on main only; explicit [] denies all rooms."""
+    if not isinstance(agent, dict):
+        return list(DEFAULT_TOKEN_ROOMS)
+    if "rooms" not in agent:
+        return list(DEFAULT_TOKEN_ROOMS)
+    raw = agent.get("rooms")
+    if raw is None or raw == "":
+        return list(DEFAULT_TOKEN_ROOMS)
+    if raw == "*" or raw == ["*"]:
+        return None
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, (list, tuple)):
+        return [str(item) for item in raw if str(item).strip()]
+    return list(DEFAULT_TOKEN_ROOMS)
+
+
+def can_access_room(agent, room_id):
+    allowed = agent_rooms(agent)
+    return allowed is None or room_id in allowed
 
 
 def authenticate(auth_header, tokens_file=None):
@@ -125,12 +154,15 @@ def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
             if path == "/api/ext/rooms":
                 with _connect(db_path) as conn:
                     rows = conn.execute("SELECT id, name, workdir, created FROM rooms ORDER BY created ASC").fetchall()
-                return self._json(200, {"rooms": [dict(r) for r in rows]})
+                rooms = [dict(r) for r in rows if can_access_room(agent, r["id"])]
+                return self._json(200, {"rooms": rooms})
 
             parts = [p for p in path.split("/") if p]
             # /api/ext/rooms/<room_id>/messages
             if len(parts) == 5 and parts[:3] == ["api", "ext", "rooms"] and parts[4] == "messages":
                 room_id = parts[3]
+                if not can_access_room(agent, room_id):
+                    return self._json(403, {"error": "room_forbidden"})
                 try:
                     limit = max(1, min(100, int((qs.get("limit") or ["30"])[0])))
                     after = float((qs.get("after") or ["0"])[0])
@@ -160,6 +192,8 @@ def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
                 return self._json(404, {"error": "not_found"})
 
             room_id = parts[3]
+            if not can_access_room(agent, room_id):
+                return self._json(403, {"error": "room_forbidden"})
             try:
                 length = int(self.headers.get("Content-Length") or "0")
             except ValueError:

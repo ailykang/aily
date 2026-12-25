@@ -153,6 +153,7 @@ class ExternalApiAndMentionTests(unittest.TestCase):
             "[ExternalBot] check status",
             relay_depth=0,
             requested_by="external_bot",
+            room_id=win.room_id,
         )
 
     def test_run_ext_bridge_command_builder(self):
