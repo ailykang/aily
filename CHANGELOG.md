@@ -4,6 +4,8 @@ AILY 공개본의 주요 변경 사항을 날짜별로 기록합니다.
 
 ## 2026-12-26
 
+- **격리 웹 메일박스 (`float_chat/isolated_mailbox.py`, `ext_api.py`)**: 톡방 전체 권한 없이 외부 웹 브라우저에서 업무 브리프를 읽고 확인된 회신만 제출할 수 있는 독립 창구(`/mailbox`)와 운영자 브리지(`/api/ext/mailbox/messages`)를 추가했습니다.
+  - 전용 DB(`isolated_mailbox.sqlite3`) 물리 분리, `mailbox_only` 토큰 3중 차단(모든 `/api/ext/rooms/*` 403), `HttpOnly; Secure; SameSite=Strict` 세션 쿠키, CSRF, HTTPS Same-Origin, 로그인 실패 제한(IP·전역), 토큰 폐기/회전 즉시 무효화, URL 비밀값 차단, 2단계 확인 회신(`mentions_disabled=true`, 로컬 CLI 실행 차단) 및 `--no-print` 비공개 토큰 발급 옵션을 포함합니다.
 - **톡방 다중 업무방 (`float_chat`)**: 데스크톱과 모바일에서 방을 추가·선택할 수 있습니다. 시작 방은 `main`이며, 메시지·세션·대기열·중지는 방마다 분리됩니다.
 - **외부 API 방 범위**: 토큰에 `rooms`가 없으면 기존처럼 `main`만 봅니다. 새 방은 해당 방이 토큰에 적혀 있을 때만 열고, 목록·조회·게시도 그 범위로 제한합니다.
 

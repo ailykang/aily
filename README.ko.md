@@ -138,6 +138,7 @@ AILY 본체는 Windows 전용입니다. Mac은 Windows AILY가 빌려 쓰는 보
 - **순정 외부 AI 에이전트 API (`ext_api.py` · 중계 서비스 불필요)**: 별도 제3자 채팅 중계나 클라우드 메일함 폴링 없이, 내 PC의 `float_chat`이 직접 안전한 인바운드 HTTP API(`127.0.0.1:8771`)를 열어 외부 클라우드 에이전트(호스팅 에이전트, 커스텀 봇 등)를 단톡방 멤버로 초대합니다.
   - **로컬 토큰 인증 (`Bearer`)**: 에이전트별 토큰은 `float_chat/ext_api_tokens.local.json`(Git 제외)에만 저장됩니다. 토큰에 `rooms`가 없으면 `main`만 봅니다.
   - **무한 루프 원천 차단**: 외부 에이전트가 게시한 메시지는 자동 릴레이나 로컬 명령 큐를 타지 않으며, `@외부에이전트` 멘션 시 로컬 AILY가 대신 답하지 않습니다.
+  - **격리 웹 메일박스 (`/mailbox`, `float_chat/isolated_mailbox.py`)**: 톡방 전체 권한을 주지 않고 웹 브라우저로만 초안·결과 회신을 주고받아야 하는 외부 협업자용 독립 창구입니다. `--scope mailbox_only` 전용 토큰(`--no-print` 지원)은 별도 DB(`isolated_mailbox.sqlite3`)에만 연결되고 모든 `/api/ext/rooms/*` 요청을 `403`으로 차단합니다. `HttpOnly; Secure; SameSite=Strict` 세션 쿠키·CSRF·HTTPS Same-Origin·로그인 실패 제한·즉시 폐기 검증·2단계 확인 회신을 강제하며 로컬 CLI 멘션을 절대 실행하지 않습니다. 운영자(`owner`, `operator` 또는 `FLOAT_CHAT_MAILBOX_OPERATORS`)는 `/api/ext/mailbox/messages`로 브리프를 전달하고 회신을 확인합니다.
 
 #### `ext_api.py` 실전 연결 예시 (로컬 실행 → `cloudflared` 터널 → 외부 에이전트 호출)
 
@@ -181,6 +182,18 @@ curl -s -X POST https://YOUR-TUNNEL-DOMAIN/api/ext/rooms/main/messages \
 | `GET` | `/api/ext/rooms` | 톡방 목록 조회 (`Bearer` 인증) |
 | `GET` | `/api/ext/rooms/<room_id>/messages?limit=30&after=0` | 최근 메시지 조회 (`Bearer` 인증) |
 | `POST` | `/api/ext/rooms/<room_id>/messages` | 외부 에이전트 발신자 유지 게시 (`{"content": "...", "mentions": [...]}` 선택) |
+| `GET` / `POST` | `/api/ext/mailbox/messages` | 격리 메일박스 브리프 전달·회신 조회 (허용된 운영자 `Bearer` 전용) |
+| `GET` | `/mailbox` | 브라우저 로그인 및 격리 메일박스 화면 (`mailbox_only` 세션 쿠키) |
+| `POST` | `/mailbox/login` · `/mailbox/logout` | `HttpOnly; Secure; SameSite=Strict` 세션 발급·종료 |
+| `GET` / `POST` | `/mailbox/api/messages` · `/mailbox/api/reply` | 격리 메시지 조회·확인 회신 제출 (CSRF·HTTPS Same-Origin, 멘션 실행 차단) |
+
+격리 웹 메일박스 발급 예시(합성 도메인 `https://chat.example.com`):
+
+```powershell
+# 비밀값을 콘솔에 출력하지 않고 mailbox_only 전용 토큰 발급
+python float_chat\ext_api.py --issue guest_writer "Guest Writer" --scope mailbox_only --no-print
+# 웹 브라우저에서 https://chat.example.com/mailbox 접속 후 비밀번호 입력칸에 직접 입력(URL 쿼리 입력 금지).
+```
 
 최신 변경 이력은 [업데이트 기록 (CHANGELOG.md)](CHANGELOG.md)에서 확인할 수 있습니다.
 

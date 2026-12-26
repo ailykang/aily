@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Standalone Inbound External Agent API for float_chat (AILY OSS).
 
-Allows external hosted agents (e.g., Pickle, Muse, Grok Bot, custom bots)
+Allows external hosted agents (e.g., custom bots or cloud assistants)
 to read float_chat rooms/messages and post replies using Bearer token auth,
 without relying on any third-party relay service.
 
@@ -11,6 +11,9 @@ Endpoints:
   GET  /api/ext/rooms
   GET  /api/ext/rooms/<room_id>/messages?limit=30&after=0
   POST /api/ext/rooms/<room_id>/messages   {"content": "...", "mentions": ["agy"]}  (mentions optional)
+  GET  /api/ext/mailbox/messages           (allowlisted bridge operators only)
+  POST /api/ext/mailbox/messages           (allowlisted bridge operators only)
+  GET/POST /mailbox, /mailbox/*            (isolated browser-auth mailbox UI/API)
 
 Tokens are stored locally in `ext_api_tokens.local.json` (git-ignored).
 """
@@ -27,7 +30,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+import isolated_mailbox  # noqa: E402
+
 DEFAULT_DB = BASE_DIR / "float_chat.sqlite3"
+DEFAULT_MAILBOX_DB = BASE_DIR / "isolated_mailbox.sqlite3"
 DEFAULT_TOKENS_FILE = BASE_DIR / "ext_api_tokens.local.json"
 MAX_BODY_BYTES = 64 * 1024
 MAX_CONTENT_CHARS = 12000
@@ -54,7 +62,7 @@ def load_tokens(tokens_file=None):
 DEFAULT_TOKEN_ROOMS = ("main",)
 
 
-def issue_token(agent_id, display_name, tokens_file=None, rooms=None):
+def issue_token(agent_id, display_name, tokens_file=None, rooms=None, scope=None):
     """Create or rotate a Bearer token for an external agent."""
     path = Path(tokens_file) if tokens_file else DEFAULT_TOKENS_FILE
     tokens = load_tokens(path)
@@ -65,8 +73,15 @@ def issue_token(agent_id, display_name, tokens_file=None, rooms=None):
         "token": token,
         "created_at": time.time(),
     }
-    if rooms is not None:
-        entry["rooms"] = rooms
+    if scope == isolated_mailbox.MAILBOX_SCOPE:
+        entry["scope"] = isolated_mailbox.MAILBOX_SCOPE
+        entry["rooms"] = []
+        entry["allowed_rooms"] = [isolated_mailbox.MAILBOX_ROOM_ID]
+    else:
+        if rooms is not None:
+            entry["rooms"] = rooms
+        if scope:
+            entry["scope"] = str(scope)
     tokens[agent_id] = entry
     path.write_text(json.dumps(tokens, ensure_ascii=False, indent=2), encoding="utf-8")
     return token
@@ -76,6 +91,8 @@ def agent_rooms(agent):
     """None means every room. Missing rooms keeps existing tokens on main only; explicit [] denies all rooms."""
     if not isinstance(agent, dict):
         return list(DEFAULT_TOKEN_ROOMS)
+    if isolated_mailbox.is_mailbox_scoped_agent(agent):
+        return []
     if "rooms" not in agent:
         return list(DEFAULT_TOKEN_ROOMS)
     raw = agent.get("rooms")
@@ -102,6 +119,8 @@ def authenticate(auth_header, tokens_file=None):
     if not supplied:
         return None
     for info in load_tokens(tokens_file).values():
+        if not isinstance(info, dict) or info.get("revoked"):
+            continue
         expected = str(info.get("token") or "")
         if expected and hmac.compare_digest(supplied, expected):
             return info
@@ -118,7 +137,35 @@ def _connect(db_path):
         conn.close()
 
 
-def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
+def make_handler(
+    db_path=DEFAULT_DB,
+    tokens_file=DEFAULT_TOKENS_FILE,
+    mailbox_db_path=None,
+    mailbox_allowed_hosts=None,
+    mailbox_allow_http_hosts=None,
+    mailbox_session_ttl=isolated_mailbox.SESSION_TTL_SECONDS,
+    mailbox_now_fn=time.time,
+    mailbox_rate_limiter=None,
+    mailbox_trusted_proxies=isolated_mailbox.TRUSTED_PROXY_PEERS,
+    mailbox_bridge_operators=None,
+):
+    resolved_mailbox_db = (
+        Path(mailbox_db_path)
+        if mailbox_db_path is not None
+        else Path(db_path).with_name("isolated_mailbox.sqlite3")
+    )
+    mailbox_ctrl = isolated_mailbox.IsolatedMailboxController(
+        mailbox_db_path=resolved_mailbox_db,
+        load_tokens_fn=lambda: load_tokens(tokens_file),
+        allowed_hosts=mailbox_allowed_hosts,
+        allow_http_hosts=mailbox_allow_http_hosts,
+        session_ttl_seconds=mailbox_session_ttl,
+        now_fn=mailbox_now_fn,
+        login_rate_limiter=mailbox_rate_limiter,
+        trusted_proxies=mailbox_trusted_proxies,
+        bridge_operators=mailbox_bridge_operators,
+    )
+
     class ExtAPIHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -132,17 +179,38 @@ def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _require_auth(self):
+        def _require_auth(self, allow_mailbox_scope=False):
             agent = authenticate(self.headers.get("Authorization", ""), tokens_file)
             if not agent:
                 self._json(401, {"error": "unauthorized"})
                 return None
+            if not allow_mailbox_scope and isolated_mailbox.is_mailbox_scoped_agent(agent):
+                self._json(403, {"error": "scope_forbidden"})
+                return None
             return agent
+
+        def _read_optional_json(self, limit):
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return None
+            if length < 0 or length > limit:
+                return None
+            if length == 0:
+                return {}
+            try:
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                return None
+            return data if isinstance(data, dict) else None
 
         def do_GET(self):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path.rstrip("/")
             qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/mailbox" or path.startswith("/mailbox/"):
+                return mailbox_ctrl.handle_get(self, parsed)
 
             if path == "/api/ext/health":
                 return self._json(200, {"ok": True, "service": "float_chat_ext_api"})
@@ -150,6 +218,17 @@ def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
             agent = self._require_auth()
             if not agent:
                 return
+
+            if path == "/api/ext/mailbox/messages":
+                if not isolated_mailbox.is_mailbox_bridge_operator(agent, mailbox_ctrl.bridge_operators):
+                    return self._json(403, {"error": "mailbox_operator_only"})
+                try:
+                    limit = max(1, min(100, int((qs.get("limit") or ["50"])[0])))
+                    after = float((qs.get("after") or ["0"])[0])
+                except ValueError:
+                    return self._json(400, {"error": "invalid query parameters"})
+                items = mailbox_ctrl.store.list_messages(limit=limit, after=after)
+                return self._json(200, {"room_id": isolated_mailbox.MAILBOX_ROOM_ID, "messages": items})
 
             if path == "/api/ext/rooms":
                 with _connect(db_path) as conn:
@@ -183,9 +262,28 @@ def make_handler(db_path=DEFAULT_DB, tokens_file=DEFAULT_TOKENS_FILE):
         def do_POST(self):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path.rstrip("/")
+            if path == "/mailbox" or path.startswith("/mailbox/"):
+                return mailbox_ctrl.handle_post(self, parsed)
+
             agent = self._require_auth()
             if not agent:
                 return
+
+            if path == "/api/ext/mailbox/messages":
+                if not isolated_mailbox.is_mailbox_bridge_operator(agent, mailbox_ctrl.bridge_operators):
+                    return self._json(403, {"error": "mailbox_operator_only"})
+                body = self._read_optional_json(isolated_mailbox.MAX_REPLY_BODY_BYTES)
+                if not body:
+                    return self._json(400, {"error": "invalid_json"})
+                saved = mailbox_ctrl.store.add_brief(
+                    content=body.get("content"),
+                    title=body.get("title", ""),
+                    sender="operator",
+                    kind=body.get("kind", "brief"),
+                )
+                if not saved:
+                    return self._json(400, {"error": "invalid_content"})
+                return self._json(201, {"ok": True, "message": saved})
 
             parts = [p for p in path.split("/") if p]
             if not (len(parts) == 5 and parts[:3] == ["api", "ext", "rooms"] and parts[4] == "messages"):
@@ -265,16 +363,36 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8771)
     ap.add_argument("--db", default=str(DEFAULT_DB))
+    ap.add_argument("--mailbox-db", default=None, help="Isolated mailbox SQLite path (default: next to --db)")
     ap.add_argument("--tokens", default=str(DEFAULT_TOKENS_FILE))
     ap.add_argument("--issue", nargs=2, metavar=("AGENT_ID", "DISPLAY_NAME"), help="Issue a Bearer token and exit")
+    ap.add_argument("--scope", default=None, help="Optional token scope when using --issue (e.g. mailbox_only)")
+    ap.add_argument("--no-print", action="store_true", help="Do not print the issued token to stdout")
     args = ap.parse_args()
 
     if args.issue:
-        tok = issue_token(args.issue[0], args.issue[1], args.tokens)
-        print(json.dumps({"agent_id": args.issue[0], "name": args.issue[1], "token": tok}, ensure_ascii=False))
+        tok = issue_token(args.issue[0], args.issue[1], args.tokens, scope=args.scope)
+        if args.no_print:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "agent_id": args.issue[0],
+                        "name": args.issue[1],
+                        "scope": args.scope,
+                        "written": True,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(json.dumps({"agent_id": args.issue[0], "name": args.issue[1], "token": tok}, ensure_ascii=False))
         return
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.db, args.tokens))
+    server = ThreadingHTTPServer(
+        (args.host, args.port),
+        make_handler(args.db, args.tokens, mailbox_db_path=args.mailbox_db),
+    )
     print(f"float_chat External Agent API listening on http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()

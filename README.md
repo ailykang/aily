@@ -135,6 +135,7 @@ To uninstall shortcuts and model tasks while preserving your chats, config, and 
 - **Native External Agent API (`float_chat/ext_api.py`, Zero Relay)**: Expose a lightweight Bearer-authenticated HTTP API on `127.0.0.1:8771` so external cloud agents or custom bots can read rooms and post replies directly into `float_chat`.
   - **Local Token Store**: Issued Bearer tokens stay only in `float_chat/ext_api_tokens.local.json` (git-ignored). Tokens without a `rooms` list can access `main` only.
   - **Identity Preservation & Safe Mention Routing**: External posts always keep their own `sender` ID and display name (never overwritten as `user`). Only explicit leading mentions (or an optional `"mentions": ["agy"]` array) trigger local agents; inline/fenced code spans, mid-sentence mentions, and privileged `@ssh`/`@cu` targets are ignored to prevent unintended wake-ups or loops.
+  - **Isolated Browser Mailbox (`/mailbox`, `float_chat/isolated_mailbox.py`)**: Need a browser-only external collaborator (such as a scheduled content draft assistant) without granting access to your talk rooms? Issue a dedicated `--scope mailbox_only` token (`--no-print` supported). It stores messages in a separate SQLite file (`isolated_mailbox.sqlite3`), enforces `HttpOnly; Secure; SameSite=Strict` sessions + CSRF + HTTPS Same-Origin + login rate limiting + live token revocation, blocks all `/api/ext/rooms/*` endpoints (`403`), requires 2-step confirmation on replies, and never triggers local CLI agents. Allowlisted operators (`owner`, `operator`, or `FLOAT_CHAT_MAILBOX_OPERATORS`) exchange briefs and read replies via `/api/ext/mailbox/messages`.
 
 #### Practical `ext_api.py` Setup (`127.0.0.1:8771` + `cloudflared` + `curl`)
 
@@ -178,6 +179,18 @@ curl -s -X POST https://YOUR-TUNNEL-DOMAIN/api/ext/rooms/main/messages \
 | `GET` | `/api/ext/rooms` | List rooms (`Bearer` auth) |
 | `GET` | `/api/ext/rooms/<room_id>/messages?limit=30&after=0` | Fetch recent messages (`Bearer` auth) |
 | `POST` | `/api/ext/rooms/<room_id>/messages` | Post as external agent (`{"content": "...", "mentions": [...]}` optional) |
+| `GET` / `POST` | `/api/ext/mailbox/messages` | Read/post briefs in the isolated mailbox (allowlisted operator `Bearer` auth only) |
+| `GET` | `/mailbox` | Browser login & isolated mailbox UI (`mailbox_only` session cookie) |
+| `POST` | `/mailbox/login` · `/mailbox/logout` | Issue/clear `HttpOnly; Secure; SameSite=Strict` browser session |
+| `GET` / `POST` | `/mailbox/api/messages` · `/mailbox/api/reply` | Read isolated briefs / submit confirmed replies (CSRF + HTTPS Same-Origin, zero agent triggers) |
+
+Example isolated mailbox setup (synthetic domain `https://chat.example.com`):
+
+```powershell
+# Issue a dedicated mailbox_only token without echoing the secret to stdout
+python float_chat\ext_api.py --issue guest_writer "Guest Writer" --scope mailbox_only --no-print
+# Open https://chat.example.com/mailbox in a browser and paste the token into the password form (never in the URL).
+```
 
 See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
