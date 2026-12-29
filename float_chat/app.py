@@ -836,6 +836,8 @@ class SessionManagerDialog(QDialog):
 
         for p in eng.CLI_PROVIDERS:
             key = f'{p}@{ssh_host}' if ssh_host else p
+            api_mode = self.engine.get_auth_modes(room_id).get(p)=='api'
+            if api_mode:key += ':api'
             cur_sid = self.engine.get_session_id(room_id, key) or ''
             row = QHBoxLayout()
             # Editable list: pick a recent local session (time · folder · first request) or paste an ID.
@@ -844,7 +846,7 @@ class SessionManagerDialog(QDialog):
             le.setInsertPolicy(QComboBox.NoInsert)
             le.setMinimumWidth(260)
             le.addItem('(새 세션)', '')
-            for sid, label in ([] if ssh_host else eng.recent_cli_sessions(p)):
+            for sid, label in ([] if ssh_host or api_mode else eng.recent_cli_sessions(p)):
                 le.addItem(label, sid)
                 le.setItemData(le.count() - 1, sid, Qt.ToolTipRole)
             i = le.findData(cur_sid)
@@ -855,12 +857,14 @@ class SessionManagerDialog(QDialog):
             le.lineEdit().setPlaceholderText('비우면 새 세션 / 목록에서 고르거나 세션 ID 붙여넣기')
             btn_last = QPushButton('최근(--last)')
             btn_last.clicked.connect(lambda _=False, e=le: e.setEditText(eng.SESSION_LAST))
+            btn_last.setEnabled(not api_mode)
+            le.setEditable(not api_mode or bool(cur_sid))
             btn_new = QPushButton('새 세션')
             btn_new.clicked.connect(lambda _=False, e=le: e.setCurrentIndex(0))
             row.addWidget(le, 1)
             row.addWidget(btn_last)
             row.addWidget(btn_new)
-            form.addRow(eng.PROVIDER_LABELS[p], row)
+            form.addRow(eng.PROVIDER_LABELS[p]+(' · API' if api_mode else ''), row)
             self.edits[key] = le
 
         lay.addLayout(form)
@@ -1088,7 +1092,7 @@ class FloatingChatWindow(QMainWindow):
         self.space_cb.setToolTip('AILY v0.9.1 기억·색인 공간 (자동 / HQ 업무 / 개인 분리)')
         row3.addWidget(self.space_cb)
 
-        model_btn = QPushButton('⚙️ 모델')
+        model_btn = QPushButton('모델')
         model_btn.setToolTip('AILY · Codex · Claude · AGY 각 모델 선택')
         model_btn.clicked.connect(self._open_models_dialog)
         row3.addWidget(model_btn)
@@ -1097,6 +1101,10 @@ class FloatingChatWindow(QMainWindow):
         sess_btn.setToolTip('세션 ID 확인 / 최근 세션(--last) 이어가기 / 새 세션 초기화')
         sess_btn.clicked.connect(self._open_sessions_dialog)
         row3.addWidget(sess_btn)
+        auth_btn = QPushButton('구독 / API')
+        auth_btn.setToolTip('방별 CLI 인증 방식 · API는 명시적 선택')
+        auth_btn.clicked.connect(self._open_auth_dialog)
+        row3.addWidget(auth_btn)
         h_outer.addLayout(row3)
 
         main_lay.addWidget(header)
@@ -1289,6 +1297,31 @@ class FloatingChatWindow(QMainWindow):
         dlg = ModelSettingsDialog(self.engine, self.room_id, self)
         if dlg.exec() == QDialog.Accepted:
             self._refresh_provider_badges()
+
+    def _open_auth_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('구독 / API')
+        layout = QFormLayout(dialog)
+        layout.addRow(QLabel('현재 방에만 적용됩니다. API는 별도 비용이 발생할 수 있습니다.'))
+        choices = {}
+        current = self.engine.get_auth_modes(self.room_id)
+        for provider in eng.AUTH_MODE_PROVIDERS:
+            box = QComboBox(dialog)
+            box.addItem('구독 (CLI 로그인 확인)', 'subscription')
+            box.addItem('API (명시적 선택)', 'api')
+            box.setCurrentIndex(max(0,box.findData(current[provider])))
+            layout.addRow(eng.PROVIDER_LABELS[provider], box)
+            choices[provider]=box
+        layout.addRow('Antigravity', QLabel('계정 로그인만 · API 전환 미지원'))
+        layout.addRow('AILY', QLabel('로컬 · 전환 대상 아님'))
+        layout.addRow(QLabel('원격 CLI 인증은 미확인 · 변경 시 자동 API 전환 없음'))
+        buttons=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel,dialog)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addRow(buttons)
+        if dialog.exec()==QDialog.Accepted:
+            proposed={p:b.currentData() for p,b in choices.items()}
+            if any(proposed[p]=='api' and current[p]!='api' for p in proposed):
+                if QMessageBox.question(self,'API 과금 확인','선택한 방의 직접 호출에 API 비용이 발생할 수 있습니다. 저장하시겠습니까?')!=QMessageBox.Yes:return
+            for p,m in proposed.items():self.engine.set_auth_mode(self.room_id,p,m)
 
     def _open_usage_dialog(self):
         dialog = QDialog(self)
@@ -1625,6 +1658,8 @@ class FloatingChatWindow(QMainWindow):
         ref = eng.message_session_ref(message)
         sid = ref['session_id'] if ref and message['room_id'] == self.room_id and ref['provider'] == sender else None
         py = Path(sys.executable).with_name('python.exe')  # 톡방은 pythonw 로 떠서 콘솔이 없다
+        # Opening a session from this UI must not silently switch billing routes.
+        running = running or bool(message and (message.get('meta') or {}).get('auth_mode') == 'api')
         argv, note = eng.session_open_command(sender, sid, running, python_exe=str(py) if py.exists() else None)
         if not argv:
             QMessageBox.information(self, '세션에서 보기', note)
@@ -1633,8 +1668,15 @@ class FloatingChatWindow(QMainWindow):
         if not running:
             note += '\n\n이 창을 연 채로 톡방에서 같은 AI를 부르지 마세요. 같은 세션을 두 곳에서 동시에 열게 됩니다.'
             QMessageBox.information(self, '세션에서 보기', note)
+        env = None
+        if not running:
+            try:
+                env, flags = eng.cli_auth_plan(sender, 'subscription', argv[0])
+                argv[1:1] = flags
+            except ValueError as e:
+                QMessageBox.warning(self,'세션에서 보기',str(e));return
         # cmd /k: 오류가 나도 창이 바로 닫히지 않게 한다.
-        subprocess.Popen(['cmd', '/k', 'title', title, '&&', *argv], cwd=str(self.workdir),
+        subprocess.Popen(['cmd', '/k', 'title', title, '&&', *argv], cwd=str(self.workdir), env=env,
                          creationflags=subprocess.CREATE_NEW_CONSOLE)
 
     def _append_bubble_widget(self, msg, subtitle=''):
@@ -2207,7 +2249,7 @@ class FloatingChatWindow(QMainWindow):
         sid = res.get('session_id')
 
         usage = res.get('usage') or {}
-        meta = {'session_id': sid, 'elapsed': elapsed, 'session_remote': bool(res.get('session_remote'))}
+        meta = {'session_id': sid, 'elapsed': elapsed, 'session_remote': bool(res.get('session_remote')), 'auth_mode':res.get('auth_mode','subscription')}
         if usage:
             meta['usage'] = usage
         self.engine.update_message(msg_id, content=out, status=status, meta=meta)

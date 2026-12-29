@@ -585,7 +585,7 @@ class FloatChatEngineV2Tests(unittest.TestCase):
         proc.stderr = io.StringIO('429 Too Many Requests')
         proc.poll.return_value = None
         with patch.object(eng, 'find_cli_path', return_value='codex'), \
-             patch.object(eng.subprocess, 'Popen', return_value=proc), patch.object(eng.subprocess, 'run'):
+             patch.object(eng.subprocess, 'Popen', return_value=proc), patch.object(eng.subprocess, 'run'), patch.object(eng,'cli_auth_plan',return_value=({},[])):
             result = self.engine.run_cli_direct(
                 self.room_id, 'stop', 'codex', self.tmp.name, '시험',
                 on_chunk=lambda _: self.engine.cancel_active('stop'),

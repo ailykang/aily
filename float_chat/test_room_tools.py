@@ -326,6 +326,22 @@ class P0Tests(unittest.TestCase):
             self.assertEqual(self.eng.get_agent_models(rid)['codex'],'o3')
             self.assertEqual(self.eng.get_agent_models(other)['codex'],'')
 
+    def test_auth_mode_settings_only_explicit_owner_and_room(self):
+        rid=self.new_room();other=self.new_room();path='/api/room-auth-modes'
+        self.assertEqual(self.req(path+'?room_id='+rid)[1]['modes'],{'codex':'subscription','claude':'subscription'})
+        b={'room_id':rid,'agent_id':'claude','mode':'api','confirmed':True}
+        self.assertEqual(self.req(path,{**b,'confirmed':False})[0],400)
+        self.assertEqual(self.req(path,{**b,'agent_id':'agy'})[0],400)
+        self.assertEqual(self.req(path,b,header=False)[0],401)
+        self.assertEqual(self.req(path,b,header=False,cookie=True)[0],403)
+        self.assertEqual(self.req(path,b,origin='https://foreign.invalid')[0],403)
+        self.assertEqual(self.req(path,b)[1]['modes']['claude'],'api')
+        self.assertEqual(self.eng.get_auth_modes(other)['claude'],'subscription')
+        self.assertFalse(self.eng.pop_pending_commands(rid))
+        r=self.eng.run_cli_direct(rid,'fixture','claude','unused','test',requested_by='aily')
+        self.assertEqual(r['status'],'failed')
+        self.assertEqual(self.req(path,{**b,'mode':'subscription'})[1]['modes']['claude'],'subscription')
+
     def test_exact_local_message_session_owner_only(self):
         rid=self.new_room();other=self.new_room()
         self.eng.set_session_id(rid,'codex','latest-other-session')

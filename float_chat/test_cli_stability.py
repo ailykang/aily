@@ -26,7 +26,7 @@ class CliCompletionAndQueueTests(unittest.TestCase):
         self.engine = eng.FloatChatEngine(db_path=self.folder / 'test.sqlite3')
 
     def invoke(self, proc, msg_id='first', provider='codex', **kwargs):
-        with patch.object(eng, 'find_cli_path', return_value=provider), \
+        with patch.object(eng, 'find_cli_path', return_value=provider), patch.object(eng,'cli_auth_plan',return_value=({},[])), \
              patch.object(eng.subprocess, 'Popen', return_value=proc):
             return self.engine.run_cli_direct('main', msg_id, provider, str(self.folder), '시험', **kwargs)
 

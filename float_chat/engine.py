@@ -112,7 +112,9 @@ API_KEY_ENVS = (
     'ANTHROPIC_API_KEY',
     'GEMINI_API_KEY',
     'GOOGLE_API_KEY',
-    'CODEX_API_KEY',
+    'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'ANTHROPIC_AUTH_TOKEN',
+    'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL',
+    'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
 )
 
 MENTION_ALIASES = {
@@ -197,6 +199,46 @@ def redact(text):
     for pat, repl in _SECRET_PATTERNS:
         out = pat.sub(repl, out)
     return out
+
+
+AUTH_MODE_PROVIDERS = ('codex', 'claude')
+
+
+def cli_auth_plan(provider, mode, exe, *, check=True):
+    """Return a sanitized env and provider-native auth flags; never perform inference or login."""
+    env, _ = subscription_safe_env()
+    if mode not in ('subscription', 'api'):
+        raise ValueError('지원하지 않는 인증 모드입니다.')
+    if provider == 'agy':
+        if mode != 'subscription':raise ValueError('AGY API 전환은 지원하지 않습니다.')
+        return env, []  # Existing account-only CLI; no billing-mode selector exists.
+    if provider not in AUTH_MODE_PROVIDERS:raise ValueError('지원하지 않는 인증 제공자입니다.')
+    if provider == 'codex':
+        forced = 'chatgpt' if mode == 'subscription' else 'api'
+        flags = ['-c', f'forced_login_method="{forced}"', '-c', 'model_provider="openai"']
+        if mode == 'api':
+            key = os.environ.get('CODEX_API_KEY') or os.environ.get('OPENAI_API_KEY')
+            if key:env['CODEX_API_KEY'] = key
+        status = [exe, 'login', 'status', *flags]
+    else:
+        flags = ['--setting-sources', '', '--settings', json.dumps({'forceLoginMethod': 'claudeai' if mode == 'subscription' else 'console'})] if mode == 'subscription' else ['--bare', '--setting-sources', '']
+        if mode == 'api':
+            key = os.environ.get('ANTHROPIC_API_KEY')
+            if not key:raise ValueError('Claude API 키 환경 변수가 없습니다.')
+            env['ANTHROPIC_API_KEY'] = key
+        status = [exe, *flags, 'auth', 'status', '--json'] if mode == 'subscription' else [exe, 'auth', 'status', '--json']
+    if check:
+        try:
+            r = subprocess.run(status, env=env, capture_output=True, encoding='utf-8', errors='replace', timeout=20, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if provider == 'codex':
+                output = (r.stdout + r.stderr).lower()
+                verified = r.returncode == 0 and ('logged in using chatgpt' in output if mode == 'subscription' else 'logged in using an api key' in output or 'logged in using api key' in output)
+            else:
+                info=json.loads(r.stdout)
+                verified = r.returncode == 0 and info.get('loggedIn') is True and info.get('apiProvider') == 'firstParty' and info.get('authMethod') == ('claude.ai' if mode == 'subscription' else 'api_key')
+        except (OSError, ValueError, subprocess.SubprocessError):verified=False
+        if not verified:raise ValueError('선택한 인증 방식이 확인되지 않아 실행하지 않았습니다. CLI 인증 상태를 확인하세요.')
+    return env, flags
 
 
 def subscription_safe_env():
@@ -1381,6 +1423,15 @@ class FloatChatEngine:
     def set_agent_model(self, room_id, provider, model):
         self.set_setting(room_id, f'model:{provider}', (model or '').strip())
 
+    def get_auth_modes(self, room_id):
+        return {p:self.get_setting(room_id, 'auth_mode:'+p, 'subscription') for p in AUTH_MODE_PROVIDERS}
+
+    def set_auth_mode(self, room_id, provider, mode):
+        if provider not in AUTH_MODE_PROVIDERS or mode not in ('subscription','api'):
+            raise ValueError('지원하지 않는 인증 모드입니다.')
+        if not self.get_room(room_id) or self.room_archived(room_id):raise ValueError('방을 찾을 수 없습니다.')
+        self.set_setting(room_id, 'auth_mode:'+provider, mode)
+
     # --- Session management ---
     def get_session_id(self, room_id, provider):
         with self._db() as c:
@@ -1805,7 +1856,12 @@ class FloatChatEngine:
         if requested_by not in (None,'user','owner','cu'):
             kwargs.update(mode='read-only',ssh_host=None,remote_workdir=None,use_session=False,include_history=False)
         ssh_host = kwargs.get('ssh_host')
+        auth_mode = self.get_auth_modes(room_id).get(provider, 'subscription')
+        if requested_by not in (None,'user','owner') and auth_mode == 'api':
+            return {'provider':provider,'status':'failed','output':'API 모드는 소유자가 직접 호출해야 합니다.','elapsed':0.0}
+        kwargs['auth_mode'] = auth_mode
         session_key = f'{provider}@{ssh_host}' if ssh_host else provider
+        if auth_mode == 'api':session_key += ':api'
         stop_event = threading.Event()
         with self._lock:
             lk = self._session_locks.setdefault(session_key, threading.Lock())
@@ -1869,11 +1925,13 @@ class FloatChatEngine:
         on_status=None,
         *,
         stop_event,
+        auth_mode='subscription',
     ):
         if provider not in CLI_PROVIDERS:
             return {'provider': provider, 'status': 'failed', 'output': f'지원하지 않는 CLI: {provider}', 'elapsed': 0.0}
 
         session_key = f'{provider}@{ssh_host}' if ssh_host else provider
+        if auth_mode == 'api':session_key += ':api'
         existing_sid = None
         t0 = time.monotonic()
         usage = {}
@@ -1966,6 +2024,7 @@ class FloatChatEngine:
                 'returncode': rc,
                 'session_id': sid,
                 'session_remote': bool(ssh_host),
+                'auth_mode': auth_mode,
                 'output': output or f'[응답 없음 · rc={rc}]',
                 'elapsed': round(time.monotonic() - t0, 2),
                 'usage': usage,
@@ -1984,6 +2043,7 @@ class FloatChatEngine:
                 has_session=bool(existing_sid), mode=mode,
             )
             if ssh_host:
+                if self._cli_runner is None:raise ValueError('원격 CLI 인증 방식은 확인할 수 없어 실행하지 않았습니다.')
                 ssh_exe = find_cli_path('ssh')
                 if not ssh_exe and self._cli_runner is None:
                     raise ValueError('ssh.exe를 찾을 수 없습니다.')
@@ -2038,7 +2098,10 @@ class FloatChatEngine:
                     on_chunk(out)
                 return finish(rc, new_sid, out, err)
 
-            env, _ = subscription_safe_env()
+            env, auth_flags = cli_auth_plan(provider, auth_mode, exe)
+            if stop_event.is_set():return finish(-1, None, '[사용자 중지]')
+            if provider == 'codex':cmd[1:1] = auth_flags
+            elif provider == 'claude':cmd[1:1] = auth_flags
             creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
             proc = subprocess.Popen(
                 cmd,
@@ -2112,7 +2175,7 @@ class FloatChatEngine:
                         sid, piece, note = parse_stream_json_line(provider, raw_line, on_event=observe_event)
                         if sid and sid != bound_sid:
                             # Bind only stream-observed identity to this exact message.
-                            self.update_message(msg_id, meta={**self.message_meta(msg_id), 'session_id': sid})
+                            self.update_message(msg_id, meta={**self.message_meta(msg_id), 'session_id': sid, 'auth_mode':auth_mode})
                             bound_sid = sid
                         if sid and sid != new_sid:
                             new_sid = sid

@@ -12,7 +12,7 @@ from pathlib import Path
 from aily_config import CONFIG
 from room_tools import RoomTools, RoomToolError
 from owner_totp import OwnerTOTP, AuthError
-from engine import AGENT_MODEL_PRESETS, message_session_ref
+from engine import AGENT_MODEL_PRESETS, AUTH_MODE_PROVIDERS, message_session_ref
 
 BASE_DIR = Path(__file__).resolve().parent
 TOKEN_FILE = BASE_DIR / 'mobile_access.key'
@@ -293,7 +293,7 @@ MOBILE_HTML = r"""<!DOCTYPE html>
  <section class="tool-panel" id="panel-team" hidden>
   <p>조직 역할 기록입니다. 실제 접근 권한 또는 초대는 별도이며 변경되지 않습니다. 구성원을 누르면 멘션만 입력됩니다.</p>
   <div id="memberList" class="tool-list" aria-label="구성원 목록"></div>
-  <button class="tool-item" onclick="openTools('invite')">초대 코드 관리 ↗</button><button class="tool-item" onclick="showModels()">모델 설정 ↗</button>
+  <button class="tool-item" onclick="openTools('invite')">초대 코드 관리 ↗</button><button class="tool-item" onclick="showModels()">모델 ↗</button><button class="tool-item" onclick="showAuthModes()">구독 / API ↗</button>
   <label>연결된 에이전트<select id="memberId"></select></label>
   <label>표시 이름<input id="memberName" maxlength="80" autocomplete="off"></label>
   <label>역할<input id="memberRole" maxlength="160" autocomplete="off"></label>
@@ -559,6 +559,13 @@ async function revokeInvite(room,id){
  try{await api('/api/room-invitation-revoke',{room_id:room,id});clearInviteCode();await loadInvites(room);status('초대 회수 완료');}catch(e){status(e.message,true);}
 }
 async function copyInvite(){let el=document.getElementById('inviteCode');if(!el.value)return;try{await navigator.clipboard.writeText(el.value);status('초대 코드를 복사했습니다.');}catch{el.focus();el.select();status('코드를 직접 복사해 주세요.');}}
+async function showAuthModes(){
+ const room=toolRoom,d=await api('/api/room-auth-modes?room_id='+encodeURIComponent(room));if(!active(room,'team'))return;
+ const dialog=document.createElement('dialog'),title=document.createElement('h3'),info=document.createElement('p');dialog.id='authModeDialog';
+ title.textContent='구독 / API';info.textContent='현재 방에만 적용됩니다. API는 별도 비용이 발생할 수 있습니다. AGY 계정 로그인만 (API 전환 미지원), AILY 로컬.';dialog.append(title,info);
+ for(const [provider,mode] of Object.entries(d.modes)){const label=document.createElement('label'),select=document.createElement('select'),save=document.createElement('button');label.textContent=LABELS[provider]||provider;for(const [value,text] of [['subscription','구독'],['api','API']]){const o=document.createElement('option');o.value=value;o.textContent=text;select.append(o);}select.value=mode;save.textContent='저장';save.onclick=async()=>{try{const value=select.value;if(value==='api'&&!confirm('API 별도 과금 가능성을 확인하셨습니까?'))return;await api('/api/room-auth-modes',{room_id:room,agent_id:provider,mode:value,confirmed:value==='api'});save.textContent='저장됨';}catch(e){alert(e.message);}};label.append(select,save);dialog.append(label);}
+ const close=document.createElement('button');close.textContent='닫기';close.onclick=()=>dialog.close();dialog.addEventListener('close',()=>dialog.remove());dialog.append(close);document.body.append(dialog);dialog.showModal();
+}
 async function showModels(){const room=toolRoom,d=await api('/api/room-models?room_id='+encodeURIComponent(room));if(!active(room,'team'))return;const dialog=document.createElement('dialog');const title=document.createElement('h3');title.textContent='현재 방 모델 설정';dialog.append(title);for(const a of d.agents){const label=document.createElement('label');label.textContent=a.display_name+' (실제 로그인/모델 사용 가능 여부 미검증)';const select=document.createElement('select');for(const v of a.presets){const o=document.createElement('option');o.value=v;o.textContent=v||'CLI 기본값';select.append(o);}if(!a.presets.includes(a.current)){const o=document.createElement('option');o.value=a.current;o.textContent='기존 설정: '+a.current;select.append(o);}select.value=a.current;const save=document.createElement('button');save.textContent='저장';save.onclick=async()=>{try{await api('/api/room-models',{room_id:room,agent_id:a.agent_id,model:select.value});save.textContent='저장됨';}catch(e){alert(e.message);}};label.append(select,save);dialog.append(label);}const close=document.createElement('button');close.textContent='닫기';close.onclick=()=>{dialog.close();dialog.remove();};dialog.append(close);document.body.append(dialog);dialog.showModal();}
 async function loadMentionChoices(room){const d=await api('/api/room-members?room_id='+encodeURIComponent(room));if(room!==ROOM)return;const list=document.getElementById('mentions');list.replaceChildren();const ids=d.members.filter(m=>d.agents.some(a=>a.agent_id===m.agent_id&&a.configured));for(const m of ids){const btn=document.createElement('button');btn.className='chip';btn.textContent='@'+m.agent_id;btn.onclick=()=>addTag('@'+m.agent_id);list.append(btn);}if(ids.length){const all=document.createElement('button');all.className='chip';all.textContent='@all';all.onclick=()=>addTag('@all');list.append(all);}else list.textContent='현재 방에 선택된 연결 에이전트가 없습니다.';}
 async function toggleRoomPin(){const room=toolRoom;const d=await api('/api/room-pin?room_id='+encodeURIComponent(room));await api('/api/room-pin',{room_id:room,pinned:!d.pinned});await loadRooms();status(d.pinned?'고정 해제':'상단 고정');}
@@ -797,6 +804,13 @@ class MobileWebServer:
                             if type(body.get('pinned')) is not bool:return self._reply_json(400,{'error':'invalid_pin'})
                             srv.engine.set_setting(room,'pinned','1' if body['pinned'] else '0')
                         out={'pinned':srv.engine.room_pinned(room)};status=200
+                    elif path == '/api/room-auth-modes':
+                        if not room or not srv.engine.get_room(room) or srv.engine.room_archived(room):return self._reply_json(404,{'error':'room_not_found'})
+                        if method=='POST':
+                            aid=body.get('agent_id');mode=body.get('mode')
+                            if aid not in AUTH_MODE_PROVIDERS or mode not in ('subscription','api') or (mode=='api' and body.get('confirmed') is not True):return self._reply_json(400,{'error':'invalid_auth_mode'})
+                            srv.engine.set_auth_mode(room,aid,mode)
+                        out={'modes':srv.engine.get_auth_modes(room)};status=200
                     elif path == '/api/room-models':
                         srv.room_tools.list_members(room)
                         agents=[a for a in srv.engine.configured_agents() if a['configured']]
@@ -881,7 +895,7 @@ class MobileWebServer:
                 if not self._is_authed() and not (path=='/' and self._base_authed()):
                     return self._reply_json(401, {'error': 'unauthorized'})
                 path = urllib.parse.urlparse(self.path).path
-                if path in ('/api/configured-agents','/api/room-archive','/api/room-pin','/api/room-models','/api/room-attachment','/api/room-mode','/api/room-invitations','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
+                if path in ('/api/configured-agents','/api/room-archive','/api/room-pin','/api/room-models','/api/room-auth-modes','/api/room-attachment','/api/room-mode','/api/room-invitations','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
                     return self._room_tools_dispatch(path,'GET')
                 if path == '/':
                     body = MOBILE_HTML.encode('utf-8')
@@ -936,7 +950,7 @@ class MobileWebServer:
                     return self._reply_json(401, {'error': 'unauthorized'})
                 path = urllib.parse.urlparse(self.path).path
                 body = self._read_json(14_500_000 if path=='/api/room-attachment' else 262144)
-                if path in ('/api/configured-agents','/api/room-archive','/api/room-pin','/api/room-models','/api/room-attachment','/api/room-mode','/api/room-member-remove','/api/room-invitations','/api/room-invitation-revoke','/api/rooms','/api/room-name','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
+                if path in ('/api/configured-agents','/api/room-archive','/api/room-pin','/api/room-models','/api/room-auth-modes','/api/room-attachment','/api/room-mode','/api/room-member-remove','/api/room-invitations','/api/room-invitation-revoke','/api/rooms','/api/room-name','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
                     if not isinstance(body,dict):
                         return self._reply_json(400,{'error':'invalid_json'})
                     return self._room_tools_dispatch(path,'POST',body)
