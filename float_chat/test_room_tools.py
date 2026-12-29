@@ -32,11 +32,12 @@ class P0Tests(unittest.TestCase):
         self.base='http://127.0.0.1:'+str(self.srv._httpd.server_port)
     def tearDown(self):
         self.srv.stop();self.tmp.cleanup()
-    def req(self,path,body=None,header=True,origin=None,bearer=None):
+    def req(self,path,body=None,header=True,origin=None,bearer=None,cookie=False):
         headers={'Content-Type':'application/json'}
         if header: headers['X-Float-Token']='synthetic-owner-credential'
         if origin: headers['Origin']=origin
         if bearer: headers['Authorization']='Bearer '+bearer
+        if cookie: headers['Cookie']='fc_token=synthetic-owner-credential'
         payload=json.dumps(body).encode() if body is not None else None
         r=Request(self.base+path,data=payload,headers=headers)
         try:
@@ -202,6 +203,28 @@ class P0Tests(unittest.TestCase):
         self.assertEqual(captured[-1]['content'],'hello')
         with self.eng._db() as c:c.execute('DROP TABLE room_members')
         self.assertEqual(group_chat_policy(self.db,rid,'codex'),GROUP_CHAT_POLICY)
+
+    def test_legacy_mutations_require_header_origin_and_fixed_identity(self):
+        rid=self.new_room(); body={'room_id':rid,'text':'test','content':'safe notice','sender':'user'}
+        for path in ('/api/send','/api/stop','/api/checkin','/api/post'):
+            self.assertEqual(self.req(path+'?token=synthetic-owner-credential',body,header=False)[0],403)
+            self.assertEqual(self.req(path,body,origin='https://foreign.invalid',cookie=True)[0],403)
+            self.assertEqual(self.req(path,body,header=False,cookie=True)[0],403)
+        self.assertEqual(self.eng.pop_pending_commands(rid),[])
+        self.assertEqual(self.req('/api/post',body)[0],200)
+        last=self.eng.list_messages(rid)[-1]
+        self.assertEqual((last['sender'],last['role']),('system','system'))
+        self.assertEqual(self.req('/api/send',body,origin=self.base,cookie=True)[0],200)
+        self.assertEqual(self.eng.pop_pending_commands(rid)[0]['kind'],'send')
+
+    def test_untrusted_coalescer_never_promotes(self):
+        c=engine.TargetCoalescer()
+        c.enqueue_pending('codex','external',restricted=True,requested_by='peer')
+        c.enqueue_pending('codex','owner',restricted=False,requested_by='user')
+        self.assertTrue(c.pop_pending('codex')['meta']['restricted'])
+        c.enqueue_pending('codex','same',restricted=False,requested_by='user')
+        c.enqueue_pending('codex','same',restricted=True,requested_by='peer')
+        self.assertTrue(c.pop_pending('codex')['meta']['restricted'])
 
     def test_failed_event_rolls_back_document(self):
         rid=self.new_room()

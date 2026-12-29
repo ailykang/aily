@@ -654,6 +654,7 @@ class MobileWebServer:
             def _room_tools_dispatch(self, path, method, body=None):
                 if not self._owner_tools():
                     return self._reply_json(403, {'error':'owner_header_required'})
+                if method=='POST' and self.headers.get('Content-Type','').split(';',1)[0].strip().lower()!='application/json': return self._reply_json(400,{'error':'invalid_json'})
                 body = body or {}
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 room = body.get('room_id') or (qs.get('room_id') or [''])[0]
@@ -785,6 +786,9 @@ class MobileWebServer:
                     if not isinstance(body,dict):
                         return self._reply_json(400,{'error':'invalid_json'})
                     return self._room_tools_dispatch(path,'POST',body)
+                if path in ('/api/send','/api/stop','/api/checkin','/api/post'):
+                    if not self._owner_tools(): return self._reply_json(403,{'error':'owner_header_required'})
+                    if self.headers.get('Content-Type','').split(';',1)[0].strip().lower()!='application/json' or not isinstance(body,dict): return self._reply_json(400,{'error':'invalid_json'})
                 room_id = self._room_id(body)
                 if path in ('/api/send', '/api/stop', '/api/checkin', '/api/post') and not room_id:
                     return self._reply_json(404, {'error': 'room_not_found'})
@@ -802,11 +806,11 @@ class MobileWebServer:
                     return self._reply_json(200, {'ok': True, 'id': cid, 'room_id': room_id})
                 if path == '/api/post':
                     # External monitor/cron proactive alert push
-                    sender = str(body.get('sender') or 'system')
+                    sender = 'system'
                     content = str(body.get('content') or '').strip()
                     if not content:
                         return self._reply_json(400, {'error': 'empty content'})
-                    m = srv.engine.add_message(room_id, sender, 'assistant', content, status='done')
+                    m = srv.engine.add_message(room_id, sender, 'system', content, status='done')
                     return self._reply_json(200, {'ok': True, 'message_id': m['id'], 'room_id': room_id})
                 return self._reply_json(404, {'error': 'not found'})
 

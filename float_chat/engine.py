@@ -368,11 +368,8 @@ def parse_external_mentions(text, explicit_mentions=None):
     """Extract local AI targets for an external-agent message.
 
     - If explicit_mentions is provided (list/tuple), only those valid local targets are returned.
-    - Otherwise, strips fenced/inline code spans and only matches leading @mentions at line start,
-      blocking privileged targets (ssh, cu). External '@all' routes to 'aily' (single triage)
-      unless specific local targets are also explicitly addressed, preventing agent storms.
-    - If no leading @mention is present at all, checks line 1 for a leading local agent name callout
-      while still ignoring mid-sentence mentions.
+    - Otherwise, only leading explicit local @mentions trigger; no @all, inferred name callouts,
+      remote shell or desktop automation.
     """
     targets = []
     if explicit_mentions is not None:
@@ -383,8 +380,6 @@ def parse_external_mentions(text, explicit_mentions=None):
         return targets
 
     scan = strip_code_spans(text or '')
-    saw_all = False
-    saw_any_at = False
     for line in scan.splitlines():
         line_s = line.strip()
         if not line_s:
@@ -393,20 +388,12 @@ def parse_external_mentions(text, explicit_mentions=None):
         if not m:
             continue
         for tok in re.findall(r'@([A-Za-z가-힣0-9_-]+)', m.group(1)):
-            saw_any_at = True
             low = tok.casefold()
             if MENTION_ALIASES.get(low) == 'all':
-                saw_all = True
                 continue
             for mapped in _resolve_mention_target(tok, allowed=PROVIDERS, expand_all=False):
                 if mapped not in targets:
                     targets.append(mapped)
-    if saw_all and not targets:
-        return ['aily']
-    if not targets and not saw_any_at:
-        first_line = next((ln.strip() for ln in scan.splitlines() if ln.strip()), '')
-        named_targets, _, _ = _extract_leading_name_callouts(first_line, allowed=PROVIDERS)
-        return named_targets
     return targets
 
 
@@ -452,13 +439,16 @@ class TargetCoalescer:
                 }
                 return 'queued', 1
             if norm in slot['norms']:
+                slot['meta']['restricted']=bool(slot['meta'].get('restricted') or meta.get('restricted'))
                 return 'deduped', slot['count']
             slot['prompts'].append(prompt)
             slot['norms'].add(norm)
             slot['count'] += 1
+            restricted=bool(slot['meta'].get('restricted') or meta.get('restricted'))
             for k, v in meta.items():
                 if v is not None:
                     slot['meta'][k] = v
+            slot['meta']['restricted']=restricted
             return 'merged', slot['count']
 
     def pop_pending(self, target):
@@ -860,21 +850,21 @@ def build_cli_command(provider, exe_path, workdir, prompt_text=None, session_id=
     is_work = (mode == 'work')
 
     if provider == 'codex':
+        sb = 'workspace-write' if is_work else 'read-only'
         if sid:
             cmd = [exe_path, 'exec', 'resume']
             if sid == SESSION_LAST:
                 cmd.append('--last')
             else:
                 cmd.append(sid)
-            cmd.extend(['--json', '--skip-git-repo-check', *CODEX_LEAN])
+            cmd.extend(['--json', '--skip-git-repo-check', *CODEX_LEAN, '-c', f'sandbox_mode=\"{sb}\"', '-c', 'approval_policy=\"never\"'])
             if img:
                 cmd.extend(['-i', img])
             if mdl:
                 cmd.extend(['-m', mdl])
             cmd.append('-')
             return cmd
-        sb = 'workspace-write' if is_work else 'read-only'
-        cmd = [exe_path, 'exec', '--json', '--sandbox', sb, '--skip-git-repo-check', *CODEX_LEAN, '-C', str(workdir)]
+        cmd = [exe_path, 'exec', '--json', '--sandbox', sb, '--skip-git-repo-check', *CODEX_LEAN, '-c', 'approval_policy=\"never\"', '-C', str(workdir)]
         if img:
             cmd.extend(['-i', img])
         if mdl:
@@ -912,7 +902,6 @@ def build_cli_command(provider, exe_path, workdir, prompt_text=None, session_id=
                 exe_path, '-p', arg_prompt,
                 '--mode', 'accept-edits',
                 '--sandbox',
-                '--dangerously-skip-permissions',
                 '--output-format', 'stream-json',
             ]
         else:
@@ -958,17 +947,18 @@ def build_remote_cli_command(provider, session_id=None, mode='read-only', model=
         raise ValueError('올바르지 않은 모델명 형식입니다.')
     cd_prefix = ''
     if remote_workdir and remote_workdir.strip():
-        safe_dir = remote_workdir.strip().replace('"', '')
-        cd_prefix = f'cd "{safe_dir}" && '
+        import shlex
+        cd_prefix = 'cd -- '+shlex.quote(remote_workdir.strip())+' && '
 
     if provider == 'codex':
+        sb = 'workspace-write' if is_work else 'read-only'
         m_flag = f' -m {mdl}' if mdl else ''
         if sid == SESSION_LAST:
-            return f'{cd_prefix}codex exec resume --last --json --skip-git-repo-check{m_flag} -'
+            return f'{cd_prefix}codex exec resume --last --json --skip-git-repo-check -c sandbox_mode={sb} -c approval_policy=never{m_flag} -'
         if sid:
-            return f'{cd_prefix}codex exec resume {sid} --json --skip-git-repo-check{m_flag} -'
+            return f'{cd_prefix}codex exec resume {sid} --json --skip-git-repo-check -c sandbox_mode={sb} -c approval_policy=never{m_flag} -'
         sb = 'workspace-write' if is_work else 'read-only'
-        return f'{cd_prefix}codex exec --json --sandbox {sb} --skip-git-repo-check{m_flag} -'
+        return f'{cd_prefix}codex exec --json --sandbox {sb} --skip-git-repo-check -c approval_policy=never{m_flag} -'
 
     if provider == 'claude':
         m_flag = f' --model {mdl}' if mdl else ''
@@ -978,7 +968,7 @@ def build_remote_cli_command(provider, session_id=None, mode='read-only', model=
 
     if provider == 'agy':
         m_flag = f' --model {mdl}' if mdl else ''
-        am = 'accept-edits --sandbox --dangerously-skip-permissions' if is_work else 'plan --sandbox'
+        am = 'accept-edits --sandbox' if is_work else 'plan --sandbox'
         res = ' -c' if sid == SESSION_LAST else (f' -r {sid}' if sid else '')
         return f'{cd_prefix}agy -p --mode {am} --output-format stream-json{m_flag}{res}'
 
@@ -1299,6 +1289,7 @@ class FloatChatEngine:
                 'INSERT INTO rooms(id, name, workdir, created, updated) VALUES(?,?,?,?,?)',
                 (rid, title, str(wd), now, now),
             )
+        self.set_setting(rid,'exec_mode','read-only')
         self.set_room_profile(rid, owner=owner, collaborators=collaborators, purpose=purpose)
         return self.room_profile(rid)
 
@@ -1369,9 +1360,10 @@ class FloatChatEngine:
             ).fetchall()
             return {r['provider']: r['session_id'] for r in rows}
 
-    def set_session_id(self, room_id, provider, session_id):
+    def set_session_id(self, room_id, provider, session_id, *, scope=None):
         sid = (session_id or '').strip()
         with self._db() as c:
+            c.execute('DELETE FROM room_settings WHERE room_id=? AND key=?',(room_id,'session_scope:'+provider))
             if not sid:
                 c.execute('DELETE FROM room_sessions WHERE room_id=? AND provider=?', (room_id, provider))
             else:
@@ -1381,6 +1373,8 @@ class FloatChatEngine:
                        ON CONFLICT(room_id, provider) DO UPDATE SET session_id=excluded.session_id, updated=excluded.updated''',
                     (room_id, provider, sid, time.time()),
                 )
+                if scope is not None:
+                    c.execute('INSERT INTO room_settings(room_id,key,value) VALUES(?,?,?)',(room_id,'session_scope:'+provider,scope))
 
     def clear_sessions(self, room_id, provider=None):
         with self._db() as c:
@@ -1717,6 +1711,8 @@ class FloatChatEngine:
     def run_cli_direct(self, room_id, msg_id, provider, *args, requested_by=None, **kwargs):
         """Serialize calls per CLI session (avoids codex 'already has an active writer'),
         auto-recover from session conflicts with a fresh session, and humanize quota errors."""
+        if requested_by not in (None,'user','owner','cu'):
+            kwargs.update(mode='read-only',ssh_host=None,remote_workdir=None,use_session=False,include_history=False)
         ssh_host = kwargs.get('ssh_host')
         session_key = f'{provider}@{ssh_host}' if ssh_host else provider
         stop_event = threading.Event()
@@ -1885,6 +1881,9 @@ class FloatChatEngine:
 
         try:
             existing_sid = self.get_session_id(room_id, session_key) if use_session else None
+            session_scope = json.dumps([mode, str(Path(workdir).resolve()) if not ssh_host else str(remote_workdir or ''), ssh_host or ''])
+            if provider == 'codex' and existing_sid and (existing_sid == SESSION_LAST or self.get_setting(room_id,'session_scope:'+session_key) != session_scope):
+                existing_sid = None
             effective_prompt = user_prompt
             if image_path and provider in ('agy', 'claude'):
                 effective_prompt = f'[첨부 스크린샷 이미지: {image_path}]\n위 이미지 파일을 직접 확인한 뒤 아래 요청에 답하세요.\n\n{user_prompt}'
@@ -1942,7 +1941,7 @@ class FloatChatEngine:
                         text_parts.append(piece)
                 out = redact((final_override if final_override is not None else ''.join(text_parts))[:MAX_OUTPUT_CHARS]).strip()
                 if use_session and new_sid:
-                    self.set_session_id(room_id, session_key, new_sid)
+                    self.set_session_id(room_id, session_key, new_sid, scope=session_scope)
                 if on_chunk and out:
                     on_chunk(out)
                 return finish(rc, new_sid, out, err)
@@ -2021,7 +2020,7 @@ class FloatChatEngine:
                         if sid and sid != new_sid:
                             new_sid = sid
                             if use_session:
-                                self.set_session_id(room_id, session_key, new_sid)
+                                self.set_session_id(room_id, session_key, new_sid, scope=session_scope)
                         if note == 'RESULT_FINAL' and piece:
                             final_override = piece
                             if on_chunk:

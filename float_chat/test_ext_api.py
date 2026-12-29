@@ -79,6 +79,8 @@ class ExternalApiAndMentionTests(unittest.TestCase):
         self.assertEqual(eng.parse_external_mentions(multi_line), ["agy", "claude"])
 
         self.assertEqual(eng.parse_external_mentions("@ssh hostname\n@cu click"), [])
+        self.assertEqual(eng.parse_external_mentions("@all hello"), [])
+        self.assertEqual(eng.parse_external_mentions("Codex please review"), [])
         self.assertEqual(
             eng.parse_external_mentions("@agy do not trigger", explicit_mentions=[]),
             [],
@@ -152,8 +154,9 @@ class ExternalApiAndMentionTests(unittest.TestCase):
             "agy",
             "[ExternalBot] check status",
             relay_depth=0,
-            requested_by="external_bot",
+            requested_by="external:external_bot",
             room_id=win.room_id,
+            restricted=True,
         )
 
     def test_run_ext_bridge_command_builder(self):

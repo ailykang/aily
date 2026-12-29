@@ -248,11 +248,11 @@ class FloatChatEngineV2Tests(unittest.TestCase):
                 self.assertIn('막았습니다', win.engine.add_message.call_args.args[3])
             ssh.assert_not_called()
             cu.assert_not_called()
-            # The user's own @ssh still runs, and so does a relay in work mode.
+            # Only a direct owner call may use SSH; relays remain blocked even in work mode.
             app.FloatingChatWindow._dispatch_target(win, 'ssh', 'hostname', relay_depth=0)
             win.mode_cb.currentData.return_value = 'work'
             app.FloatingChatWindow._dispatch_target(win, 'ssh', 'hostname', relay_depth=1)
-            self.assertEqual(ssh.call_count, 2)
+            self.assertEqual(ssh.call_count, 1)
 
     def test_direct_cli_session_capture_and_resume_with_models_and_work_mode(self):
         # 1st call: codex in work mode with model gpt-5.4
@@ -277,21 +277,61 @@ class FloatChatEngineV2Tests(unittest.TestCase):
         self.assertEqual(r2['status'], 'done')
         cmd2 = self.cli_calls[1][1]
         self.assertEqual(cmd2[1:4], ['exec', 'resume', 'codex-sess-001'])
+        self.assertIn('sandbox_mode=\"workspace-write\"',cmd2)
+        self.assertIn('approval_policy=\"never\"',cmd2)
+        self.engine.run_cli_direct(self.room_id,'scope-change','codex',self.tmp.name,'safe',mode='read-only')
+        self.assertNotIn('resume',self.cli_calls[-1][1])
+        self.assertIn('read-only',self.cli_calls[-1][1])
+        self.engine.set_session_id(self.room_id,'codex','manually-selected-old-session')
+        self.engine.run_cli_direct(self.room_id,'manual-scope','codex',self.tmp.name,'safe',mode='read-only')
+        self.assertNotIn('resume',self.cli_calls[-1][1])
 
-        # AGY work mode uses --mode accept-edits --sandbox --dangerously-skip-permissions and --model
+        # AGY uses accept-edits sandbox without bypass and preserves selected model.
         r3 = self.engine.run_cli_direct(
             self.room_id, 'm3', 'agy', self.tmp.name, '파일 확인',
             mode='work', model='gemini-4-neon',
         )
         self.assertEqual(r3['session_id'], 'agy-sess-003')
         self.assertEqual(r3['output'], '안티 응답 완료')
-        cmd3 = self.cli_calls[2][1]
+        cmd3 = self.cli_calls[-1][1]
         self.assertIn('--mode', cmd3)
         self.assertIn('accept-edits', cmd3)
         self.assertIn('--sandbox', cmd3)
-        self.assertIn('--dangerously-skip-permissions', cmd3)
+        self.assertNotIn('--dangerously-skip-permissions', cmd3)
         self.assertIn('--model', cmd3)
         self.assertIn('gemini-4-neon', cmd3)
+
+    def test_agent_origins_cannot_start_second_relay(self):
+        import app
+        win=MagicMock(); win.room_id='main'; win._relay_allowed={}; win._relay_counts={};win._worker_rooms={};win._coalescer=eng.TargetCoalescer()
+        win.relay_chk.isChecked.return_value=True
+        win.mode_cb.currentData.return_value='work'
+        win.target_cb.currentData.return_value='remote'
+        win.engine.add_message.return_value={'id':'fixture-agent'}
+        with patch.object(app,'DirectCliWorker') as worker:
+            app.FloatingChatWindow._dispatch_target(win,'codex','external work',requested_by='external:user',restricted=True)
+            args=worker.call_args.args
+            self.assertEqual(args[8],'read-only');self.assertIsNone(args[10]);self.assertFalse(args[6]);self.assertFalse(args[7]);self.assertFalse(win._relay_allowed['fixture-agent'])
+        # Owner's explicit existing work mode is still honored for direct owner call.
+        win._coalescer=eng.TargetCoalescer();win.target_cb.currentData.return_value=None
+        with patch.object(app,'DirectCliWorker') as worker:
+            app.FloatingChatWindow._dispatch_target(win,'codex','owner work',requested_by='user')
+            self.assertEqual(worker.call_args.args[8],'work')
+            self.assertTrue(win._relay_allowed['fixture-agent'])
+        win._coalescer=eng.TargetCoalescer()
+        with patch.object(app,'DirectCliWorker') as worker:
+            app.FloatingChatWindow._dispatch_target(win,'codex','relay child',requested_by='claude',relay_depth=1)
+            self.assertEqual(worker.call_args.args[8],'read-only')
+            self.assertFalse(win._relay_allowed['fixture-agent'])
+
+    def test_external_never_inherits_owner_work_mode_or_session(self):
+        self.engine.run_cli_direct(self.room_id,'a','codex',self.tmp.name,'owner',mode='work')
+        self.engine.run_cli_direct(self.room_id,'b','codex',self.tmp.name,'external',requested_by='external:user',mode='work',ssh_host='test-host',use_session=True)
+        cmd=self.cli_calls[-1][1]
+        self.assertNotIn('resume',cmd)
+        self.assertIn('read-only',cmd)
+        self.assertNotIn('workspace-write',cmd)
+        self.assertNotIn('test-host',cmd)
 
     def test_session_last_sentinel(self):
         self.engine.set_session_id(self.room_id, 'claude', eng.SESSION_LAST)

@@ -850,7 +850,8 @@ class FloatingChatWindow(QMainWindow):
         self._worker_rooms = {}     # msg_id -> room_id
         self._coalescer = eng.TargetCoalescer()
         self._last_stale_sweep = 0.0
-        self._relay_counts = {}     # msg_id -> current relay depth
+        self._relay_counts = {}
+        self._relay_allowed = {}     # msg_id -> owner-enabled initial relay consent
         self._meeting_replies = set()
         self._relay_return_to = {}  # ssh msg_id -> caller provider (auto-return SSH output!)
         self._aily_tasks = {}       # CLI msg_id -> task AILY handed off (its result becomes a Skill)
@@ -1014,11 +1015,11 @@ class FloatingChatWindow(QMainWindow):
         self.mode_cb = QComboBox()
         for k, lbl in eng.EXEC_MODES.items():
             self.mode_cb.addItem(lbl, k)
-        saved_mode = self.engine.get_setting(self.room_id, 'exec_mode', 'work')
+        saved_mode = self.engine.get_setting(self.room_id, 'exec_mode', 'read-only')
         m_idx = self.mode_cb.findData(saved_mode)
-        self.mode_cb.setCurrentIndex(m_idx if m_idx >= 0 else 1)
+        self.mode_cb.setCurrentIndex(m_idx if m_idx >= 0 else self.mode_cb.findData('read-only'))
         self.mode_cb.currentIndexChanged.connect(
-            lambda: self.engine.set_setting(self.room_id, 'exec_mode', self.mode_cb.currentData() or 'work')
+            lambda: self.engine.set_setting(self.room_id, 'exec_mode', self.mode_cb.currentData() or 'read-only')
         )
         self.mode_cb.setToolTip('작업 허용 모드는 agy --mode auto / codex workspace-write / claude acceptEdits로 실행됩니다.')
         row3.addWidget(self.mode_cb)
@@ -1102,7 +1103,7 @@ class FloatingChatWindow(QMainWindow):
         opt_row.addWidget(self.ctx_chk)
 
         self.relay_chk = QCheckBox('🤝 회의 릴레이')
-        self.relay_chk.setChecked(True)
+        self.relay_chk.setChecked(False)
         self.relay_chk.setToolTip('에이전트가 다른 @AI를 부르면 자동으로 톡방에서 이어서 호출합니다.')
         opt_row.addWidget(self.relay_chk)
 
@@ -1348,7 +1349,7 @@ class FloatingChatWindow(QMainWindow):
     def _apply_room_controls(self):
         for combo, key, default in (
             (self.target_cb, 'ssh_target', ''),
-            (self.mode_cb, 'exec_mode', 'work'),
+            (self.mode_cb, 'exec_mode', 'read-only'),
             (self.space_cb, 'aily_space', 'auto'),
         ):
             combo.blockSignals(True)
@@ -1845,7 +1846,7 @@ class FloatingChatWindow(QMainWindow):
 
         for target in targets:
             self._dispatch_target(target, cleaned, relay_depth=0, image_path=attached,
-                                  requested_by=None if from_mobile else 'user', room_id=room_id)
+                                  requested_by='user', room_id=room_id)
 
     def _handle_ext_trigger(self, payload, room_id=None):
         try:
@@ -1868,7 +1869,7 @@ class FloatingChatWindow(QMainWindow):
         room_id = room_id or self.room_id
         self._relay_stopped_rooms.discard(room_id)
         for target in targets:
-            self._dispatch_target(target, prompt, relay_depth=0, requested_by=sender, room_id=room_id)
+            self._dispatch_target(target, prompt, relay_depth=0, requested_by='external:'+sender, room_id=room_id, restricted=True)
 
     def _open_remember_dialog(self, _text):
         cur_space = self.space_cb.currentData() or 'auto'
@@ -1882,7 +1883,7 @@ class FloatingChatWindow(QMainWindow):
             return {
                 'include_history': self.ctx_chk.isChecked(),
                 'use_session': self.session_chk.isChecked(),
-                'mode': self.mode_cb.currentData() or 'work',
+                'mode': self.mode_cb.currentData() or 'read-only',
                 'space': self.space_cb.currentData() or 'auto',
                 'ssh_host': self.target_cb.currentData() or None,
                 'relay_on': self.relay_chk.isChecked(),
@@ -1892,22 +1893,22 @@ class FloatingChatWindow(QMainWindow):
         return {
             'include_history': True,
             'use_session': True,
-            'mode': self.engine.get_setting(room_id, 'exec_mode', 'work') or 'work',
+            'mode': self.engine.get_setting(room_id, 'exec_mode', 'read-only') or 'read-only',
             'space': self.engine.get_setting(room_id, 'aily_space', 'auto') or 'auto',
             'ssh_host': self.engine.get_setting(room_id, 'ssh_target', '') or None,
-            'relay_on': True,
+            'relay_on': False,
             'models': self.engine.get_agent_models(room_id),
             'workdir': self._room_workdir(room_id),
         }
 
     def _dispatch_target(self, target, prompt, relay_depth=0, return_to=None, image_path=None, from_aily=False,
-                         requested_by=None, room_id=None):
+                         requested_by=None, room_id=None, restricted=False):
         origin = room_id or self.room_id
         viewing = origin == self.room_id
         if viewing:
             include_history = self.ctx_chk.isChecked() and not from_aily
             use_session = self.session_chk.isChecked() and not from_aily
-            mode = 'read-only' if from_aily else (self.mode_cb.currentData() or 'work')
+            mode = 'read-only' if from_aily else (self.mode_cb.currentData() or 'read-only')
             space = self.space_cb.currentData() or 'auto'
             ssh_host = self.target_cb.currentData() or None
             relay_on = self.relay_chk.isChecked()
@@ -1915,11 +1916,14 @@ class FloatingChatWindow(QMainWindow):
         else:
             include_history = not from_aily
             use_session = not from_aily
-            mode = 'read-only' if from_aily else (self.engine.get_setting(origin, 'exec_mode', 'work') or 'work')
+            mode = 'read-only' if from_aily else (self.engine.get_setting(origin, 'exec_mode', 'read-only') or 'read-only')
             space = self.engine.get_setting(origin, 'aily_space', 'auto') or 'auto'
             ssh_host = self.engine.get_setting(origin, 'ssh_target', '') or None
-            relay_on = True
+            relay_on = False
             workdir = (self.engine.get_room(origin) or {}).get('workdir') or self.workdir
+        restricted = bool(restricted or relay_depth or from_aily or requested_by not in (None,'user','owner'))
+        if restricted:
+            mode='read-only'; ssh_host=None; use_session=False; include_history=False; relay_on=False
         models = self.engine.get_agent_models(origin)
         coal = f'{origin}:{target}'
 
@@ -1933,7 +1937,7 @@ class FloatingChatWindow(QMainWindow):
 
         if from_aily and space == 'personal':
             return
-        if relay_depth and target in ('ssh', 'cu') and mode != 'work':
+        if restricted and target in ('ssh', 'cu'):
             self._append_if_viewing(origin, self.engine.add_message(
                 origin, 'system', 'system',
                 f'읽기 전용이라 AI가 요청한 {eng.PROVIDER_LABELS.get(target, target)} 실행을 막았습니다: {prompt[:200]}',
@@ -1958,6 +1962,7 @@ class FloatingChatWindow(QMainWindow):
                 from_aily=from_aily,
                 requested_by=requested_by,
                 room_id=origin,
+                restricted=restricted,
             )
             active_mid = self._coalescer.active_msg_id(coal)
             bubble = self._bubbles.get(active_mid) if active_mid else None
@@ -1970,13 +1975,14 @@ class FloatingChatWindow(QMainWindow):
             placeholder = self.engine.add_message(origin, 'aily', 'assistant', '응답 대기 중...', status='streaming')
             self._coalescer.mark_active(coal, placeholder['id'])
             self._relay_counts[placeholder['id']] = relay_depth
+            self._relay_allowed[placeholder['id']] = bool(relay_on and not restricted and requested_by=='user')
             self._worker_rooms[placeholder['id']] = origin
             if meeting_context:
                 self._meeting_replies.add(placeholder['id'])
             self._append_if_viewing(origin, placeholder, subtitle=f'{mdl} · {space}')
             worker = AilyWorker(
                 self.engine, origin, placeholder['id'], prompt, mdl,
-                include_history, workdir, space, relay_depth == 0, meeting_context,
+                include_history, workdir, space, not restricted and requested_by=='user', meeting_context,
             )
             worker.chunk_ready.connect(self._on_chunk)
             worker.finished_reply.connect(self._on_done)
@@ -1989,6 +1995,7 @@ class FloatingChatWindow(QMainWindow):
             host = ssh_host or hosts[0]
             placeholder = self.engine.add_message(origin, 'ssh', 'assistant', f'[{host}] 실행 중: {prompt}', status='running')
             self._relay_counts[placeholder['id']] = relay_depth
+            self._relay_allowed[placeholder['id']] = bool(relay_on and not restricted and requested_by=='user')
             self._worker_rooms[placeholder['id']] = origin
             if return_to:
                 self._relay_return_to[placeholder['id']] = (return_to, prompt)
@@ -2013,6 +2020,7 @@ class FloatingChatWindow(QMainWindow):
                 f'🖱️ Computer Use 준비 중 ({eng.PROVIDER_LABELS.get(driver, driver)})...', status='running',
             )
             self._relay_counts[placeholder['id']] = relay_depth
+            self._relay_allowed[placeholder['id']] = bool(relay_on and not restricted and requested_by=='user')
             self._worker_rooms[placeholder['id']] = origin
             self._append_if_viewing(origin, placeholder, subtitle=f'{driver} · 최대 {cu.MAX_CU_STEPS}스텝')
             worker = ComputerUseWorker(
@@ -2038,6 +2046,7 @@ class FloatingChatWindow(QMainWindow):
             )
             self._coalescer.mark_active(coal, placeholder['id'])
             self._relay_counts[placeholder['id']] = relay_depth
+            self._relay_allowed[placeholder['id']] = bool(relay_on and not restricted and requested_by=='user')
             self._worker_rooms[placeholder['id']] = origin
             if from_aily and space != 'personal':
                 self._aily_tasks[placeholder['id']] = prompt
@@ -2071,7 +2080,7 @@ class FloatingChatWindow(QMainWindow):
     def _on_done(self, msg_id, res):
         origin = self._origin_room(msg_id)
         relay_stopped = origin in self._relay_stopped_rooms
-        relay_on = self.relay_chk.isChecked() if self._viewing(origin) else True
+        relay_on = bool(self._relay_allowed.pop(msg_id,False)) and (not self._viewing(origin) or self.relay_chk.isChecked())
         out = res.get('output', '')
         elapsed = res.get('elapsed', 0.0)
         status = 'done' if res.get('status') == 'done' else 'failed'
@@ -2205,6 +2214,7 @@ class FloatingChatWindow(QMainWindow):
                         from_aily=m.get('from_aily', False),
                         requested_by=m.get('requested_by'),
                         room_id=m.get('room_id') or r,
+                        restricted=m.get('restricted',False),
                     ),
                 )
 
