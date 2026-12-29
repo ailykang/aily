@@ -789,6 +789,9 @@ class MobileLinkDialog(QDialog):
             close_btn.clicked.connect(self.accept)
             btn_row.addWidget(close_btn)
             lay.addLayout(btn_row)
+            otp=QPushButton('OTP 등록 확인 / 분실 복구')
+            otp.clicked.connect(lambda:self._otp(mobile_srv))
+            lay.addWidget(otp)
         else:
             err = QLabel('모바일 웹 서버 설정 또는 포트 8770 상태를 확인하세요.')
             err.setWordWrap(True)
@@ -796,6 +799,18 @@ class MobileLinkDialog(QDialog):
             close_btn = QPushButton('닫기')
             close_btn.clicked.connect(self.accept)
             lay.addWidget(close_btn)
+
+    def _otp(self,srv):
+        try:
+            if srv.owner_totp.enabled():
+                if QMessageBox.question(self,'OTP 복구','이 Windows 계정에서 OTP를 해제하고 인증 세션을 모두 종료할까요?')==QMessageBox.Yes:
+                    srv.owner_totp.native_reset()
+                    QMessageBox.information(self,'OTP','해제되었습니다. 브라우저를 새로고침하세요.')
+            else:
+                if QMessageBox.question(self,'OTP 등록','브라우저 등록에 사용할 일회용 확인 코드를 발급할까요?')==QMessageBox.Yes:
+                    ticket=srv.owner_totp.native_ticket()
+                    QMessageBox.information(self,'OTP 등록 확인 코드',ticket+'\n5분 이내 브라우저 OTP 설정에 입력하세요.')
+        except Exception:QMessageBox.warning(self,'OTP','보호 저장소를 확인할 수 없습니다. OTP 설정을 변경하지 않았습니다.')
 
     def _copy(self, text):
         QApplication.clipboard().setText(text)

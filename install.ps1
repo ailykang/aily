@@ -190,6 +190,8 @@ try {
     Write-Host '[2/5] 톡방에 필요한 PySide6를 설치합니다.'
     & $python -m pip install --user PySide6
     Check-Native 'PySide6 설치에 실패했습니다. 인터넷 연결을 확인하고 설치 프로그램을 다시 여세요.'
+    & $python -m pip install --user 'qrcode[pil]'
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Optional QR package unavailable; OTP manual key remains supported.' }
     New-Item -ItemType Directory -Force -Path $base | Out-Null
     Write-Host '[3/5] 공식 llama.cpp 모델 서버를 준비합니다.'
     $hint = '인터넷 연결과 디스크 공간을 확인하고 설치를 다시 실행하세요. NVIDIA PC에서는 그래픽 드라이버도 확인하세요.'

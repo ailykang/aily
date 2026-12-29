@@ -231,6 +231,9 @@ Use this when you prefer a browser layout, room/team management and Markdown doc
 Keep this beta on loopback. Remote collaborator use needs a separately reviewed secure connection and is not required for ordinary local use. Do not expose the HTTP owner console directly. See the [security and beta guide](docs/ROOM_WORKSPACE_BETA.md).
 
 
+### Optional Google Authenticator (local browser owner)
+Keep normal offline/native setup unchanged. For optional extra browser security, open the native **phone icon → OTP enrollment confirmation / recovery**, confirm and obtain the one-time five-minute ticket. In the loopback browser use **OTP → Start enrollment**, enter the ticket, scan the locally generated QR in Google Authenticator (or enter the manual key), and verify the six-digit code. The owner token alone then cannot read or mutate browser room APIs; browser sessions expire after eight hours or when locked/restarted. Reopen the native phone dialog to disable/recover OTP if the phone is lost; this trusts the signed-in Windows account and revokes all OTP sessions. The DPAPI-encrypted state is tied to that account, and enrollment refuses unavailable protected storage. Credentials are not sent to external QR services. This is not remote authorization; keep HTTP loopback-only. Do not enable if unattended legacy owner API scripts require token-only access.
+
 ### Everyday controls
 
 - **Enter** sends a message; **Shift+Enter** starts a new line. IME composition is not submitted.

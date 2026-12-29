@@ -11,6 +11,7 @@ from pathlib import Path
 
 from aily_config import CONFIG
 from room_tools import RoomTools, RoomToolError
+from owner_totp import OwnerTOTP, AuthError
 from engine import AGENT_MODEL_PRESETS
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -243,14 +244,14 @@ MOBILE_HTML = r"""<!DOCTYPE html>
 <body>
 <aside class="rail" aria-label="대화방 목록">
   <div class="rail-brand"><button type="button" id="workspaceTitle" class="brand workspace-edit" onclick="openTools('workspace')" title="워크스페이스 이름 변경">AILY <span aria-hidden="true">✎</span></button><div class="brand-sub">나의 AI 협업 공간</div></div>
-  <p class="rail-title">대화방</p><nav id="roomNav" class="room-nav" aria-label="대화방"></nav>
+  <button type="button" class="hbtn" onclick="openOtp()">OTP 보안 설정</button><p class="rail-title">대화방</p><nav id="roomNav" class="room-nav" aria-label="대화방"></nav>
 </aside>
 <header>
   <div class="header-title"><span class="room-avatar" id="roomAvatar" aria-hidden="true">A</span><div class="header-name"><h1 id="roomTitle">멀티 AI 톡방</h1><small id="workspaceSubtitle">AILY 협업 대화</small></div>
     <div class="room-picker"><select id="roomSel" aria-label="대화방 선택" onchange="changeRoom()"></select></div>
   </div>
   <div class="actions">
-    <button class="hbtn" type="button" onclick="openTools('room')">+ 방 만들기</button>
+    <button class="hbtn" type="button" onclick="openOtp()">OTP</button><button class="hbtn" type="button" onclick="openTools('room')">+ 방 만들기</button>
     <button class="hbtn" type="button" onclick="openTools('name')" aria-label="대화방 및 공간 이름 설정">이름 설정</button>
     <button class="hbtn" type="button" onclick="openTools('team')">구성원</button>
     <button class="hbtn" type="button" onclick="openTools('docs')">문서</button>
@@ -405,6 +406,7 @@ async function poll() {
   try {
     const requestedRoom=ROOM;
     const r = await fetch('/api/messages?' + roomQs(), { headers: hdrs() });
+    if(r.status===401){feed.replaceChildren();document.getElementById('roomNav').replaceChildren();if(!otpDialog.open)await openOtp();return;}
     if (!r.ok) { document.getElementById('status').dataset.state = 'error'; document.getElementById('status').textContent = '인증 오류 (' + r.status + ')'; return; }
     const data = await r.json();
     if(requestedRoom!==ROOM || data.room_id!==ROOM) return;
@@ -574,7 +576,19 @@ async function saveDocument(){await guarded('saveDocBtn',async()=>{
  if(active(room,'docs')){displayDocument(d.document);await loadDocs(room);status('문서 저장 완료');}lastSig='';await poll();
  });}
 
-loadRooms().then(poll);loadWorkspace().catch(()=>{});
+let otpEnrollment='';
+const otpDialog=document.createElement('dialog');otpDialog.className='tool-dialog';
+otpDialog.innerHTML='<h2>소유자 2단계 인증</h2><p id="otpNotice"></p><div id="otpSetup" hidden><label>네이티브 창에서 받은 확인 코드<input id="otpTicket" autocomplete="off"></label><button id="otpBegin" type="button">등록 시작</button><div id="otpSeed" hidden><img id="otpQR" alt="인증 앱 등록 QR" style="max-width:200px"><p>수동 등록 키: <code id="otpManual"></code></p></div></div><label id="otpCodeLabel">인증 앱 6자리<input id="otpCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label><button type="button" id="otpVerify">인증</button><button type="button" id="otpLogout">이 브라우저 잠금</button><button type="button" id="otpClose">닫기</button>';
+document.body.append(otpDialog);
+function clearOtp(){otpEnrollment='';document.getElementById('otpQR').removeAttribute('src');document.getElementById('otpManual').textContent='';document.getElementById('otpSeed').hidden=true;document.getElementById('otpTicket').value='';document.getElementById('otpCode').value='';}
+async function openOtp(){clearOtp();try{const d=await api('/api/owner-otp/status');document.getElementById('otpNotice').textContent=d.enabled?(d.verified?'인증됨. 분실·해제는 로그인한 Windows의 AILY 네이티브 창에서만 가능합니다.':'인증 앱의 6자리 코드를 입력하세요.'):'선택 기능입니다. AILY 네이티브 휴대폰 메뉴에서 등록 확인 코드를 받은 뒤 입력하세요.';document.getElementById('otpSetup').hidden=d.enabled;document.getElementById('otpCodeLabel').hidden=!d.enabled;document.getElementById('otpVerify').hidden=!d.enabled;document.getElementById('otpLogout').hidden=!d.enabled||!d.verified;document.getElementById('otpClose').hidden=d.enabled&&!d.verified;if(!otpDialog.open)otpDialog.showModal();}catch(e){alert('보안 상태 확인 실패');}}
+otpDialog.addEventListener('cancel',e=>{if(document.getElementById('otpClose').hidden)e.preventDefault();});
+otpDialog.addEventListener('close',clearOtp);
+document.getElementById('otpBegin').onclick=async()=>{try{const d=await api('/api/owner-otp/begin',{ticket:document.getElementById('otpTicket').value});otpEnrollment=d.enrollment;document.getElementById('otpTicket').value='';document.getElementById('otpManual').textContent=d.manual_key;if(d.qr_png)document.getElementById('otpQR').src='data:image/png;base64,'+d.qr_png;document.getElementById('otpQR').hidden=!d.qr_png;document.getElementById('otpSeed').hidden=false;document.getElementById('otpCodeLabel').hidden=false;document.getElementById('otpVerify').hidden=false;}catch(e){document.getElementById('otpNotice').textContent='등록 확인 실패. 네이티브 창에서 확인 코드를 다시 받으세요.';}};
+document.getElementById('otpVerify').onclick=async()=>{try{const code=document.getElementById('otpCode').value;await api(otpEnrollment?'/api/owner-otp/verify':'/api/owner-otp/login',{code,enrollment:otpEnrollment});clearOtp();otpDialog.close();location.reload();}catch(e){document.getElementById('otpNotice').textContent='인증 실패. 새 코드를 확인하고 잠시 뒤 시도하세요.';}};
+document.getElementById('otpLogout').onclick=async()=>{await api('/api/owner-otp/logout',{});location.reload();};document.getElementById('otpClose').onclick=()=>otpDialog.close();
+async function boot(){try{const d=await api('/api/owner-otp/status');if(d.enabled&&!d.verified){await openOtp();return;}await loadRooms();await poll();loadWorkspace().catch(()=>{});}catch(e){}}
+boot();
 setInterval(poll, 1500);setInterval(loadRooms,3000);
 </script>
 </body>
@@ -610,6 +624,7 @@ class MobileWebServer:
     def __init__(self, chat_engine, room_id='main', host=None, port=DEFAULT_PORT, token=None):
         self.engine = chat_engine
         self.room_tools = RoomTools(chat_engine)
+        self.owner_totp=OwnerTOTP(chat_engine.db_path.parent / 'owner_totp.key')
         self.room_id = room_id
         self.host = host or '127.0.0.1'
         self.port = int(port)
@@ -628,7 +643,7 @@ class MobileWebServer:
             def log_message(self, *args):
                 pass
 
-            def _is_authed(self):
+            def _base_authed(self):
                 parsed = urllib.parse.urlparse(self.path)
                 qs = urllib.parse.parse_qs(parsed.query)
                 cand = (
@@ -638,20 +653,27 @@ class MobileWebServer:
                 )
                 return bool(cand) and hmac.compare_digest(cand.encode('utf-8'), srv.token.encode('utf-8'))
 
+            def _is_authed(self):
+                return self._base_authed() and (not srv.owner_totp.enabled() or srv.owner_totp.valid(self._cookie('fc_otp')))
+
             def _cookie_token(self):
+                return self._cookie('fc_token')
+
+            def _cookie(self,name):
                 raw = self.headers.get('Cookie', '')
                 for part in raw.split(';'):
                     k, _, v = part.strip().partition('=')
-                    if k == 'fc_token':
+                    if k == name:
                         return v
                 return ''
 
-            def _reply_json(self, code, obj):
+            def _reply_json(self, code, obj, cookie=None):
                 data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
                 self.send_response(code)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
                 self.send_header('Content-Length', str(len(data)))
                 self.send_header('Cache-Control', 'no-store')
+                if cookie is not None:self.send_header('Set-Cookie',cookie)
                 self.end_headers()
                 try:
                     self.wfile.write(data)
@@ -684,7 +706,7 @@ class MobileWebServer:
                     return None
                 return room_id
 
-            def _owner_tools(self):
+            def _base_owner_tools(self):
                 # Existing local owner token MUST be in a header, not URL/cookie alone.
                 # Browser Origin, where supplied, must equal the current Host origin.
                 supplied = self.headers.get('X-Float-Token', '')
@@ -692,6 +714,31 @@ class MobileWebServer:
                 host = self.headers.get('Host', '')
                 allowed = {f'http://{host}', f'https://{host}'}
                 return bool(supplied) and hmac.compare_digest(supplied.encode('utf-8'), (srv.token or '').encode('utf-8')) and (not origin or origin in allowed)
+
+            def _owner_tools(self):
+                return self._base_owner_tools() and self._is_authed()
+
+            def _otp_dispatch(self,path,method):
+                if not self._base_owner_tools():return self._reply_json(403,{'error':'owner_header_required'})
+                if method=='GET' and path=='/api/owner-otp/status':
+                    return self._reply_json(200,{'ok':True,'enabled':srv.owner_totp.enabled(),'verified':self._is_authed()})
+                if method!='POST' or self.headers.get('Content-Type','').split(';',1)[0].strip().lower()!='application/json':return self._reply_json(400,{'error':'invalid_json'})
+                body=self._read_json()
+                if not isinstance(body,dict):return self._reply_json(400,{'error':'invalid_json'})
+                try:
+                    if path=='/api/owner-otp/begin':
+                        return self._reply_json(200,{'ok':True,**srv.owner_totp.begin(body.get('ticket'))})
+                    if path=='/api/owner-otp/verify':
+                        key=srv.owner_totp.verify_enrollment(body.get('enrollment'),body.get('code'))
+                    elif path=='/api/owner-otp/login':
+                        key=srv.owner_totp.login(body.get('code'))
+                    elif path=='/api/owner-otp/logout':
+                        srv.owner_totp.revoke(self._cookie('fc_otp'))
+                        return self._reply_json(200,{'ok':True},'fc_otp=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0')
+                    else:return self._reply_json(404,{'error':'not_found'})
+                    return self._reply_json(200,{'ok':True},'fc_otp='+key+'; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800')
+                except AuthError as e:return self._reply_json(e.status,{'error':str(e)})
+                except (OSError,ValueError,TypeError):return self._reply_json(503,{'error':'protected_storage_unavailable'})
 
             def _room_tools_dispatch(self, path, method, body=None):
                 if not self._owner_tools():
@@ -817,7 +864,8 @@ class MobileWebServer:
                     return
                 if path.startswith('/api/guest/'):
                     return self._guest_dispatch(path,'GET')
-                if not self._is_authed():
+                if path.startswith('/api/owner-otp/'):return self._otp_dispatch(path,'GET')
+                if not self._is_authed() and not (path=='/' and self._base_authed()):
                     return self._reply_json(401, {'error': 'unauthorized'})
                 path = urllib.parse.urlparse(self.path).path
                 if path in ('/api/configured-agents','/api/room-archive','/api/room-pin','/api/room-models','/api/room-attachment','/api/room-mode','/api/room-invitations','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
@@ -854,6 +902,7 @@ class MobileWebServer:
                 path = urllib.parse.urlparse(self.path).path
                 if path.startswith('/api/guest/'):
                     return self._guest_dispatch(path,'POST')
+                if path.startswith('/api/owner-otp/'):return self._otp_dispatch(path,'POST')
                 if not self._is_authed():
                     return self._reply_json(401, {'error': 'unauthorized'})
                 path = urllib.parse.urlparse(self.path).path
