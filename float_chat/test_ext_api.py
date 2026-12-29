@@ -9,11 +9,12 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import engine as eng
 import ext_api
+from room_tools import RoomTools
 
 
 class ExternalApiAndMentionTests(unittest.TestCase):
@@ -22,7 +23,9 @@ class ExternalApiAndMentionTests(unittest.TestCase):
         self.db_path = Path(self.tmp.name) / "float_chat.sqlite3"
         self.tokens_path = Path(self.tmp.name) / "ext_api_tokens.local.json"
         self.engine = eng.FloatChatEngine(db_path=self.db_path)
+        self.configured=patch.object(eng.FloatChatEngine,"configured_agents",return_value=[{"agent_id":"agy","configured":True}]);self.configured.start();self.addCleanup(self.configured.stop)
         self.room_id = self.engine.get_rooms()[0]["id"]
+        RoomTools(self.engine).assign_member(self.room_id,{"agent_id":"agy","display_name":"AGY","role":"review"})
         self.token = ext_api.issue_token("external_bot", "ExternalBot", tokens_file=self.tokens_path)
         self.server = ThreadingHTTPServer(
             ("127.0.0.1", 0),
@@ -138,6 +141,7 @@ class ExternalApiAndMentionTests(unittest.TestCase):
         import app
 
         win = MagicMock()
+        win.engine.selected_room_agents.return_value=["agy"]
         payload = json.dumps(
             {
                 "msg_id": "abc12345",

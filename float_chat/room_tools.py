@@ -1,4 +1,6 @@
 """Room owner controls. Added tables only; no permission/token or legacy data mutation."""
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -12,6 +14,10 @@ class RoomToolError(Exception):
         super().__init__(message)
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS room_attachments (
+ room_id TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,mime TEXT NOT NULL,data BLOB NOT NULL,created REAL NOT NULL,
+ PRIMARY KEY(room_id,id)
+);
 CREATE TABLE IF NOT EXISTS room_invitations (
   id TEXT PRIMARY KEY, room_id TEXT NOT NULL, display_name TEXT NOT NULL,
   permissions TEXT NOT NULL, invite_hash TEXT UNIQUE NOT NULL,
@@ -175,7 +181,7 @@ class RoomTools:
         with self.engine._db() as c:
             c.execute('BEGIN'); r=self._guest(c,token)
             # No pre-acceptance history. No internal metadata, paths, roles/commands, document or attachment payloads.
-            rows=c.execute("SELECT id,sender,content,created FROM messages WHERE room_id=? AND rowid>? AND created>=? AND role IN ('user','assistant','guest') AND status='done' ORDER BY rowid DESC LIMIT 80",(r['room_id'],r['message_cursor'],r['accepted'])).fetchall()
+            rows=c.execute("SELECT id,sender,content,created FROM messages WHERE room_id=? AND rowid>? AND created>=? AND role IN ('user','assistant','guest') AND status='done' AND COALESCE(CASE WHEN json_valid(meta_json) THEN json_extract(meta_json,'$.event') END,'')<>'room_attachment' ORDER BY rowid DESC LIMIT 80",(r['room_id'],r['message_cursor'],r['accepted'])).fetchall()
             return [dict(x) for x in reversed(rows)]
 
     def guest_post(self,token,body):
@@ -206,6 +212,41 @@ class RoomTools:
             ON CONFLICT(room_id,agent_id) DO UPDATE SET display_name=excluded.display_name,role=excluded.role,updated=excluded.updated""",(room_id,aid,name,role,now))
         # Descriptive organization membership only. Never modifies token/room/CLI ACLs.
         return {'agent_id':aid,'display_name':name,'role':role,'updated':now,'access_changed':False}
+
+    def remove_member(self,room_id,agent_id):
+        aid=clean(agent_id,'agent_id',32,True)
+        with self.engine._db() as c:
+            self.require_room(c,room_id)
+            c.execute('DELETE FROM room_members WHERE room_id=? AND agent_id=?',(room_id,aid))
+        return {'agent_id':aid,'access_changed':False}
+
+    def upload_attachment(self,room_id,body):
+        name=display_title(body.get('name',''),'name')
+        if '/' in name or chr(92) in name or name in ('.','..'):raise RoomToolError(400,'invalid_filename')
+        allowed={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.pdf':'application/pdf','.txt':'text/plain','.md':'text/plain','.csv':'text/plain'}
+        mime=allowed.get(Path(name).suffix.lower())
+        if not mime:raise RoomToolError(400,'unsupported_file_type')
+        encoded=body.get('data')
+        if not isinstance(encoded,str) or len(encoded)>14_000_000:raise RoomToolError(413,'attachment_too_large')
+        try:data=base64.b64decode(encoded,validate=True)
+        except (ValueError,binascii.Error):raise RoomToolError(400,'invalid_attachment')
+        if not data or len(data)>10*1024*1024:raise RoomToolError(413,'attachment_too_large')
+        valid=(data.startswith(bytes.fromhex('89504e470d0a1a0a')) if mime=='image/png' else data.startswith(bytes.fromhex('ffd8ff')) if mime=='image/jpeg' else data[:4]==b'RIFF' and data[8:12]==b'WEBP' if mime=='image/webp' else data.startswith(b'%PDF-') if mime=='application/pdf' else b'\x00' not in data)
+        if not valid:raise RoomToolError(400,'invalid_file_type')
+        aid=secrets.token_hex(16); now=time.time()
+        with self.engine._db() as c:
+            c.execute('BEGIN IMMEDIATE');self.require_room(c,room_id)
+            c.execute('INSERT INTO room_attachments VALUES(?,?,?,?,?,?)',(room_id,aid,name,mime,data,now))
+            meta=json.dumps({'event':'room_attachment','attachment_id':aid,'name':name,'mime':mime},ensure_ascii=False)
+            c.execute('INSERT INTO messages(id,room_id,sender,role,content,status,meta_json,created) VALUES(?,?,?,?,?,?,?,?)',(secrets.token_hex(8),room_id,'user','user','첨부: '+name,'done',meta,now))
+        return {'id':aid,'name':name,'mime':mime,'size':len(data)}
+
+    def get_attachment(self,room_id,aid):
+        with self.engine._db() as c:
+            self.require_room(c,room_id)
+            row=c.execute('SELECT id,name,mime,data FROM room_attachments WHERE room_id=? AND id=?',(room_id,aid)).fetchone()
+            if not row:raise RoomToolError(404,'attachment_not_found')
+            return {'id':row['id'],'name':row['name'],'mime':row['mime'],'data':base64.b64encode(row['data']).decode('ascii')}
 
     def list_documents(self, room_id):
         with self.engine._db() as c:

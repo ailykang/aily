@@ -58,6 +58,7 @@ from aily_config import CONFIG
 import computer_use as cu
 import engine as eng
 import mobile_server as msrv
+from room_tools import RoomTools
 
 
 DARK_QSS = """
@@ -1003,10 +1004,12 @@ class FloatingChatWindow(QMainWindow):
             btn.clicked.connect(lambda checked=False, name=p: self._insert_mention(name))
             row2.addWidget(btn)
             self.badge_btns[p] = btn
-        all_btn = QPushButton('@all')
-        all_btn.setToolTip('Codex·Claude·Antigravity 동시 호출')
+        all_btn = QPushButton('@all'); self.all_members_btn=all_btn
+        all_btn.setToolTip('현재 방에서 선택되고 설치가 확인된 에이전트만 호출')
         all_btn.clicked.connect(lambda: self._insert_mention('all'))
         row2.addWidget(all_btn)
+        room_pin=QPushButton('방📌');room_pin.setToolTip('현재 방 상단 고정/해제');room_pin.clicked.connect(self._toggle_room_pinned);row2.addWidget(room_pin)
+        member_btn=QPushButton('구성원');member_btn.clicked.connect(self._native_members);row2.addWidget(member_btn)
         h_outer.addLayout(row2)
 
         # Row 3: Execution target (Local vs SSH), Mode (read-only vs work), Models, Sessions
@@ -1229,7 +1232,10 @@ class FloatingChatWindow(QMainWindow):
             self._badge_pc = eng.aily_pc_model(timeout=2)
         info, pc = self._badge_info, self._badge_pc
         models = self.engine.get_agent_models(self.room_id)
+        selected=set(self.engine.selected_room_agents(self.room_id))
+        self.all_members_btn.setEnabled(bool(selected))
         for p, btn in self.badge_btns.items():
+            if p in eng.CLI_PROVIDERS:btn.setEnabled(p in selected)
             d = info.get(p, {})
             ok = d.get('available', False)
             color = eng.PROVIDER_COLORS.get(p, '#94a3b8') if ok else '#475569'
@@ -1298,6 +1304,25 @@ class FloatingChatWindow(QMainWindow):
         dlg = SessionManagerDialog(self.engine, self.room_id, ssh_host=ssh_host, parent=self)
         dlg.exec()
 
+    def _toggle_room_pinned(self):
+        self.engine.set_setting(self.room_id,'pinned','0' if self.engine.room_pinned(self.room_id) else '1');self._refresh_room_combo()
+
+    def _native_members(self):
+        tools=RoomTools(self.engine);dlg=QDialog(self);dlg.setWindowTitle('현재 방 구성원');layout=QVBoxLayout(dlg)
+        note=QLabel('선택한 로컬 에이전트만 @all에 포함됩니다. 설치 여부만 확인하며 계정 로그인은 미검증입니다. 접근 권한은 별도입니다.');note.setWordWrap(True);layout.addWidget(note)
+        existing={m['agent_id']:m for m in tools.list_members(self.room_id)}
+        rows=[]
+        for a in self.engine.configured_agents():
+            aid=a['agent_id']; row=QHBoxLayout(); check=QCheckBox(a['display_name']);check.setChecked(aid in existing);check.setEnabled(a['configured'] or aid in existing);row.addWidget(check)
+            role=QLineEdit(existing.get(aid,{}).get('role','협업'));row.addWidget(role)
+            mention=QPushButton('@'+aid);mention.setEnabled(aid in existing and a['configured']);mention.clicked.connect(lambda checked=False,aid=aid:self._insert_mention(aid));row.addWidget(mention)
+            row.addWidget(QLabel('설치 확인' if a['configured'] else '미설정'));layout.addLayout(row);rows.append((aid,a,check,role))
+        buttons=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel);buttons.accepted.connect(dlg.accept);buttons.rejected.connect(dlg.reject);layout.addWidget(buttons)
+        if dlg.exec()==QDialog.Accepted:
+            for aid,a,check,role in rows:
+                if check.isChecked():tools.assign_member(self.room_id,{'agent_id':aid,'display_name':a['display_name'],'role':role.text() or '협업'})
+                elif aid in existing:tools.remove_member(self.room_id,aid)
+
     def _insert_mention(self, name):
         cur = self.input_box.toPlainText()
         tag = f'@{name} '
@@ -1336,11 +1361,11 @@ class FloatingChatWindow(QMainWindow):
         self.room_cb.blockSignals(True)
         self.room_cb.setIconSize(QSize(36,24))
         self.room_cb.clear()
-        rooms = sorted(self.engine.get_rooms(), key=lambda r: (r['id'] != 'main', r['name'], r['id']))
+        rooms = sorted(self.engine.get_rooms(), key=lambda r: (not self.engine.room_pinned(r['id']),r['id'] != 'main', r['name'], r['id']))
         for room in rooms:
             profile = self.engine.room_profile(room['id'])
             label = profile['name'] if room['id'] == 'main' else f"{profile['name']} ({room['id']})"
-            self.room_cb.addItem(label, room['id'])
+            self.room_cb.addItem(('📌 ' if self.engine.room_pinned(room['id']) else '')+label, room['id'])
         idx = self.room_cb.findData(current)
         self.room_cb.setCurrentIndex(idx if idx >= 0 else 0)
         self.room_cb.blockSignals(False)
@@ -1349,6 +1374,9 @@ class FloatingChatWindow(QMainWindow):
 
     def _refresh_unread_badges(self):
         counts=self.engine.unread_counts()
+        if hasattr(self,'mode_cb'):
+            idx=self.mode_cb.findData(self.engine.get_setting(self.room_id,'exec_mode','read-only'))
+            if idx>=0 and idx!=self.mode_cb.currentIndex():self.mode_cb.blockSignals(True);self.mode_cb.setCurrentIndex(idx);self.mode_cb.blockSignals(False)
         for i in range(self.room_cb.count()):
             rid=self.room_cb.itemData(i); count=counts.get(rid,0)
             self.room_cb.setItemIcon(i,_unread_icon(count))
@@ -1721,7 +1749,7 @@ class FloatingChatWindow(QMainWindow):
                 'sender': 'system',
                 'content': (
                     '4자 멀티 AI + SSH 플로팅 톡방 (즉시 실행 · 세션 유지 · 에이전트 회의 릴레이)\n'
-                    '• @aily: 기억 기록·조회, 기록으로 초안 쓰기 / @all: Codex·Claude·Antigravity 동시 호출\n'
+                    '• @aily: 기억 기록·조회, 기록으로 초안 쓰기 / @all: 현재 방에 선택된 연결 에이전트만 호출\n'
                     '• @ssh <명령> (또는 @회사) : 설정한 SSH 원격 PC에서 직접 실행\n'
                     '• 상단 [💻 로컬 PC / 🌐 SSH: 설정한 호스트] 전환 시 AI CLI도 원격 PC에서 실행\n'
                     '• 🤝 회의 릴레이 ON: 예) "@claude @codex한테 이 코드 검토 부탁해줘" → 자동 협업 모니터링'
@@ -1869,7 +1897,7 @@ class FloatingChatWindow(QMainWindow):
         if from_web:
             targets, cleaned = ['aily'], raw
         else:
-            targets, cleaned = eng.parse_mentions(raw, default_target='codex' if attached else 'aily')
+            targets, cleaned = self.engine.resolve_room_mentions(room_id,raw,default_target='codex' if attached else 'aily')
         prefix = '[웹] ' if from_web else ('📱 ' if from_mobile else '')
         display_raw = f'{prefix}{raw}\n[📎 {Path(attached).name}]' if attached else f'{prefix}{raw}'
         user_msg = self.engine.add_message(room_id, 'user', 'user', display_raw)
@@ -1877,6 +1905,8 @@ class FloatingChatWindow(QMainWindow):
         if self._viewing(room_id):
             self._scroll_bottom(force=True)
 
+        if not targets:
+            self._append_if_viewing(room_id,self.engine.add_message(room_id,'system','system','호출할 구성원이 없습니다. 현재 방 구성원 및 연결 설정을 확인하세요.'))
         for target in targets:
             self._dispatch_target(target, cleaned, relay_depth=0, image_path=attached,
                                   requested_by='user', room_id=room_id)
@@ -1890,7 +1920,7 @@ class FloatingChatWindow(QMainWindow):
             return
         sender = str(data.get('sender') or 'external').strip() or 'external'
         display_name = str(data.get('display_name') or eng.PROVIDER_LABELS.get(sender, sender)).strip() or sender
-        targets = [t for t in (data.get('targets') or []) if t in eng.PROVIDERS]
+        targets = [t for t in (data.get('targets') or []) if t in self.engine.selected_room_agents(room_id or self.room_id)]
         content = str(data.get('content') or '').strip()
         if not targets or not content:
             return
@@ -1941,7 +1971,7 @@ class FloatingChatWindow(QMainWindow):
         if viewing:
             include_history = self.ctx_chk.isChecked() and not from_aily
             use_session = self.session_chk.isChecked() and not from_aily
-            mode = 'read-only' if from_aily else (self.mode_cb.currentData() or 'read-only')
+            mode = 'read-only' if from_aily else (self.engine.get_setting(origin,'exec_mode','read-only') or 'read-only')
             space = self.space_cb.currentData() or 'auto'
             ssh_host = self.target_cb.currentData() or None
             relay_on = self.relay_chk.isChecked()
@@ -2188,6 +2218,7 @@ class FloatingChatWindow(QMainWindow):
                     self._append_if_viewing(origin, self.engine.add_message(
                         origin, 'system', 'system',
                         '↪ 역할표(agent_roles.md)에 없거나 설치되지 않아 넘기지 않음: ' + ', '.join('@' + t for t in dropped)))
+            handoffs=[h for h in handoffs if h[0] in self.engine.selected_room_agents(origin)]
             for next_target, handoff_prompt in handoffs:
                 note_msg = self.engine.add_message(
                     origin, 'system', 'system',

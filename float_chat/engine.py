@@ -326,14 +326,14 @@ def _resolve_mention_target(tok, allowed=ALL_TARGETS, expand_all=True):
     mapped = MENTION_ALIASES.get(low)
     if mapped == 'all':
         if not expand_all:
-            return ['aily'] if 'aily' in allowed else []
+            return []
         return [p for p in PROVIDERS if p in allowed]
     if mapped and mapped in allowed:
         return [mapped]
     return []
 
 
-def parse_mentions(text, default_target='aily'):
+def parse_mentions(text, default_target='aily', *, allowed=ALL_TARGETS, all_targets=()):
     raw = (text or '').strip()
     if not raw:
         return [], ''
@@ -346,18 +346,19 @@ def parse_mentions(text, default_target='aily'):
         if low in _EXT_MENTIONS:
             ext_only = True
             continue
-        for mapped in _resolve_mention_target(tok, allowed=ALL_TARGETS):
+        mapped_targets=[a for a in all_targets if a in allowed] if MENTION_ALIASES.get(low)=='all' else _resolve_mention_target(tok,allowed=allowed)
+        for mapped in mapped_targets:
             if mapped not in targets:
                 targets.append(mapped)
     if not targets and not ext_only and not tokens:
-        named_targets, named_ext_only, named_cleaned = _extract_leading_name_callouts(stripped, allowed=ALL_TARGETS)
+        named_targets, named_ext_only, named_cleaned = _extract_leading_name_callouts(stripped, allowed=allowed)
         if named_targets:
             return named_targets, named_cleaned
         if named_ext_only:
             return [], raw
-    if not targets and not ext_only:
-        t = default_target if default_target in ALL_TARGETS else 'aily'
-        targets = [t]
+    if not targets and not ext_only and not tokens:
+        t = default_target if default_target in allowed else ('aily' if 'aily' in allowed else None)
+        targets = [t] if t else []
     cleaned = re.sub(r'^(?:\s*@[A-Za-z가-힣0-9_-]+)+\s*', '', raw).strip()
     if not cleaned:
         cleaned = raw
@@ -1540,6 +1541,32 @@ class FloatChatEngine:
                 d['meta'] = {}
             out.append(d)
         return out
+
+    def room_pinned(self,room_id):
+        return self.get_setting(room_id,'pinned','0')=='1'
+
+    def configured_agents(self):
+        """Local supported agents only. Detect executable presence, not login/quota or remote credentials."""
+        result=[]
+        icons={'aily':'A','codex':'C','claude':'CL','agy':'AG'}
+        for aid in PROVIDERS:
+            detected=bool(_read_aily_key()) if aid=='aily' else bool(find_cli_path(aid))
+            result.append({'agent_id':aid,'display_name':PROVIDER_LABELS[aid],'icon':icons[aid],
+                           'configured':detected,'availability':'configured_unverified' if detected else 'not_configured'})
+        return result
+
+    def selected_room_agents(self,room_id):
+        with self._db() as c:
+            exists=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_members'").fetchone()
+            if not exists:return []
+            selected={r[0] for r in c.execute('SELECT agent_id FROM room_members WHERE room_id=?',(room_id,))}
+        return [a['agent_id'] for a in self.configured_agents() if a['configured'] and a['agent_id'] in selected]
+
+    def resolve_room_mentions(self,room_id,text,default_target='aily'):
+        selected=self.selected_room_agents(room_id)
+        # Direct owner privileged commands stay explicit, never included in @all.
+        allowed=tuple(dict.fromkeys(['aily',*selected,'ssh','cu']))
+        return parse_mentions(text, default_target='aily', allowed=allowed,all_targets=selected)
 
     def unread_counts(self):
         """One local owner identity, shared across the desktop and owner browser."""

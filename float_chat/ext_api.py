@@ -321,7 +321,7 @@ def make_handler(
                     return self._json(400, {"error": "invalid_mentions"})
 
             eng = _ensure_engine()
-            targets = eng.parse_external_mentions(content, explicit_mentions=explicit_mentions)
+            targets = [t for t in eng.parse_external_mentions(content, explicit_mentions=explicit_mentions) if t in eng.FloatChatEngine(db_path=db_path).selected_room_agents(room_id)]
             triggered = bool(targets)
 
             msg_id = secrets.token_hex(8)

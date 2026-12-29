@@ -248,6 +248,47 @@ class P0Tests(unittest.TestCase):
         self.assertEqual(self.req('/api/room-read',{'room_id':rid,'message_ids':[later['id']]},header=False,bearer=token)[0],401)
         self.assertNotIn('unread',self.req('/api/guest/room',header=False,bearer=token)[1]['room'])
 
+    def test_room_selected_members_scope_and_all(self):
+        rid=self.new_room();other=self.new_room()
+        agents=[{'agent_id':'codex','configured':True},{'agent_id':'claude','configured':False},{'agent_id':'agy','configured':True}]
+        with patch.object(engine.FloatChatEngine,'configured_agents',return_value=agents):
+            self.assertEqual(self.eng.resolve_room_mentions(rid,'@all test')[0],[])
+            for aid in ('codex','claude'):
+                self.req('/api/room-members',{'room_id':rid,'agent_id':aid,'display_name':aid,'role':'review'})
+            self.req('/api/room-members',{'room_id':other,'agent_id':'agy','display_name':'agy','role':'review'})
+            self.assertEqual(self.eng.resolve_room_mentions(rid,'@all test')[0],['codex'])
+            self.assertEqual(self.eng.resolve_room_mentions(other,'@all test')[0],['agy'])
+            self.assertEqual(self.eng.resolve_room_mentions(rid,'@agy test')[0],[])
+            self.assertEqual(self.eng.resolve_room_mentions(rid,'@claude test')[0],[])
+            self.assertEqual(self.req('/api/room-member-remove',{'room_id':rid,'agent_id':'codex'})[0],200)
+            self.assertEqual(self.eng.resolve_room_mentions(rid,'@all test')[0],[])
+            self.assertFalse(ext_api.can_access_room({'rooms':['*']},rid,self.db))
+
+    def test_owner_attachment_and_mode_room_scope(self):
+        import base64
+        rid=self.new_room();other=self.new_room()
+        b={'room_id':rid,'name':'fixture.txt','data':base64.b64encode(b'hello').decode()}
+        self.assertEqual(self.req('/api/room-attachment',b,header=False)[0],401)
+        self.assertEqual(self.req('/api/room-attachment',{**b,'name':'../secret.txt'})[0],400)
+        self.assertEqual(self.req('/api/room-attachment',{**b,'name':'fixture.exe'})[0],400)
+        code,d=self.req('/api/room-attachment',b);self.assertEqual(code,201)
+        aid=d['attachment']['id']; self.assertEqual(self.req('/api/room-attachment?room_id='+rid+'&id='+aid)[1]['attachment']['data'],b['data'])
+        self.assertEqual(self.req('/api/room-attachment?room_id='+other+'&id='+aid)[0],404)
+        self.assertEqual(self.eng.pop_pending_commands(rid),[])
+        self.assertEqual(self.req('/api/room-mode?room_id='+rid)[1]['mode'],'read-only')
+        self.assertEqual(self.req('/api/room-pin',{'room_id':other,'pinned':True})[1]['pinned'],True)
+        self.assertEqual(self.req('/api/rooms')[1]['rooms'][0]['id'],other)
+        self.assertTrue(engine.FloatChatEngine(db_path=self.db).room_pinned(other))
+        self.assertEqual(self.req('/api/room-mode',{'room_id':rid,'mode':'work'})[0],400)
+        self.assertEqual(self.req('/api/room-mode',{'room_id':rid,'mode':'work','confirmed':True})[1]['mode'],'work')
+        self.assertEqual(self.eng.get_setting(other,'exec_mode'),'read-only')
+        self.assertEqual(self.req('/api/room-mode',{'room_id':rid,'mode':'work','confirmed':True},header=False)[0],401)
+        with patch.object(engine.FloatChatEngine,'configured_agents',return_value=[{'agent_id':'codex','configured':True}]):
+            self.assertEqual(self.req('/api/room-models',{'room_id':rid,'agent_id':'codex','model':'invalid'})[0],400)
+            self.assertEqual(self.req('/api/room-models',{'room_id':rid,'agent_id':'codex','model':'o3'})[0],200)
+            self.assertEqual(self.eng.get_agent_models(rid)['codex'],'o3')
+            self.assertEqual(self.eng.get_agent_models(other)['codex'],'')
+
     def test_failed_event_rolls_back_document(self):
         rid=self.new_room()
         with self.eng._db() as c:c.execute("CREATE TRIGGER fixture_fail_event BEFORE INSERT ON messages WHEN NEW.sender='system' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;")

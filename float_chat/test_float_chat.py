@@ -133,7 +133,7 @@ class FloatChatEngineV2Tests(unittest.TestCase):
     def test_mentions_and_ssh_alias(self):
         self.assertEqual(eng.parse_mentions('@회사 hostname'), (['ssh'], 'hostname'))
         self.assertEqual(eng.parse_mentions('@ssh dir'), (['ssh'], 'dir'))
-        self.assertEqual(eng.parse_mentions('@all 점검'), (['aily', 'codex', 'claude', 'agy'], '점검'))
+        self.assertEqual(eng.parse_mentions('@all 점검'), ([], '점검'))
         self.assertEqual(eng.parse_mentions('@aily 기억 목록'), (['aily'], '기억 목록'))
 
     def test_long_room_history_passes_latest_messages_in_order(self):
@@ -305,7 +305,7 @@ class FloatChatEngineV2Tests(unittest.TestCase):
         import app
         win=MagicMock(); win.room_id='main'; win._relay_allowed={}; win._relay_counts={};win._worker_rooms={};win._coalescer=eng.TargetCoalescer()
         win.relay_chk.isChecked.return_value=True
-        win.mode_cb.currentData.return_value='work'
+        win.mode_cb.currentData.return_value='work';win.engine.get_setting.return_value='work'
         win.target_cb.currentData.return_value='remote'
         win.engine.add_message.return_value={'id':'fixture-agent'}
         with patch.object(app,'DirectCliWorker') as worker:

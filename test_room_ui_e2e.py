@@ -4,7 +4,9 @@ import sys,tempfile,threading,json,os
 from http.server import ThreadingHTTPServer
 sys.path.insert(0,str(Path(__file__).parent/'float_chat'))
 import mobile_server, engine,room_tools
+from unittest.mock import patch
 from playwright.sync_api import sync_playwright
+engine.FloatChatEngine.configured_agents=lambda self:[{"agent_id":a,"display_name":n,"icon":n[0],"configured":True,"availability":"configured_unverified"} for a,n in [("codex","Codex"),("claude","Claude")]]
 base=Path(os.environ.get("AILY_TEST_ARTIFACTS",tempfile.mkdtemp(prefix="aily-ui-test-")))
 base.mkdir(parents=True,exist_ok=True)
 results=[]
@@ -54,7 +56,7 @@ with tempfile.TemporaryDirectory() as td:
     page.screenshot(path=str(base/f'renamed-{width}.png'))
     page.locator("button[onclick=\"openTools('team')\"]").click()
     for aid,name,role in [('codex','Codex','Implementation'),('claude','Claude','Review')]:
-     page.locator('#memberId').fill(aid);page.locator('#memberName').fill(name);page.locator('#memberRole').fill(role)
+     page.locator('#memberId').select_option(aid);page.locator('#memberName').fill(name);page.locator('#memberRole').fill(role)
      page.locator('#saveMemberBtn').click()
      page.locator('#memberList').get_by_text(name,exact=False).wait_for()
     page.screenshot(path=str(base/f'team-{width}.png'))
