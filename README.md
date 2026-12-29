@@ -236,6 +236,9 @@ Keep normal offline/native setup unchanged. For optional extra browser security,
 
 ### Everyday controls
 
+- Closing the native Talk Room with **X** exits it (active jobs require confirmation); minimizing keeps it open. Reopening the same installation activates its existing window rather than creating another tray icon. The separate local model and AI workspace are unaffected.
+
+
 - **Enter** sends a message; **Shift+Enter** starts a new line. IME composition is not submitted.
 - **Members**: select installed or configured local providers for this room; role labels are descriptive only. Click members to insert a mention. `@all` addresses only the selected configured local members; an empty roster never invokes every CLI. External agents require explicit separately scoped credentials.
 - **Create room**: select configured local members when creating a private room; membership does not execute anything or grant outside access. Archive an idle room to hide it and block routing/guest access; restore it when needed. History/documents/attachments remain intact. Main cannot be archived.

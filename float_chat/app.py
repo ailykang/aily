@@ -9,6 +9,8 @@ Features:
 - Local PC or configured SSH host execution + @ssh direct command
 """
 from datetime import date
+import hashlib
+import os
 import json
 import re
 import subprocess
@@ -17,7 +19,8 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize, QLockFile, QStandardPaths
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QColor, QFontMetrics, QGuiApplication, QTextOption, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -890,6 +893,8 @@ class FloatingChatWindow(QMainWindow):
         self.workdir = self.room['workdir']
 
         self._bubbles = {}          # msg_id -> MessageBubble
+        self._closing = False
+        self._restart_requested = False
         self._workers = {}          # msg_id -> QThread
         self._worker_rooms = {}     # msg_id -> room_id
         self._coalescer = eng.TargetCoalescer()
@@ -1225,7 +1230,7 @@ class FloatingChatWindow(QMainWindow):
         act_restart = QAction('🔄 재시작 (코드 반영)', self)
         act_restart.triggered.connect(self._restart_app)
         act_quit = QAction('종료', self)
-        act_quit.triggered.connect(QApplication.instance().quit)
+        act_quit.triggered.connect(self.close)
         menu.addAction(act_show)
         menu.addAction(act_restart)
         menu.addSeparator()
@@ -1568,7 +1573,7 @@ class FloatingChatWindow(QMainWindow):
         if force:
             self._stick_bottom = True
         if self._stick_bottom:
-            QTimer.singleShot(30, lambda: self.scroll.verticalScrollBar().setValue(self.scroll.verticalScrollBar().maximum()))
+            QTimer.singleShot(30, self, lambda: self.scroll.verticalScrollBar().setValue(self.scroll.verticalScrollBar().maximum()))
 
     def _bubble_max_width(self):
         return max(160, int(self.scroll.viewport().width() * 0.86))
@@ -1747,7 +1752,7 @@ class FloatingChatWindow(QMainWindow):
 
     def _run_proactive_checkin(self, manual=False, room_id=None):
         room_id = room_id or self.room_id
-        if self.engine.room_archived(room_id) is True:return
+        if getattr(self,'_closing',False) is True or self.engine.room_archived(room_id) is True:return
         now_s = time.strftime('%H:%M')
         room_workers = [mid for mid, rid in self._worker_rooms.items() if rid == room_id]
         if room_workers:
@@ -1815,32 +1820,28 @@ class FloatingChatWindow(QMainWindow):
         self._ack_visible_room(msgs)
 
     def _restart_app(self):
+        self._request_exit(restart=True)
+
+    def _request_exit(self, restart=False):
+        if self._closing:
+            return
         if self._workers:
-            ans = QMessageBox.question(
-                self,
-                '톡방 재시작 확인',
-                f'현재 실행 중인 작업이 {len(self._workers)}건 있습니다. 중지하고 재시작할까요?',
-            )
-            if ans != QMessageBox.Yes:
-                return
-            for room in self.engine.get_rooms():
+            ans = QMessageBox.question(self, '톡방 종료 확인',
+                f'현재 작업 {len(self._workers)}건이 실행 중입니다. 중지하고 {"재시작" if restart else "종료"}할까요?')
+            if ans != QMessageBox.Yes:return
+        self._closing=True
+        self._restart_requested=restart
+        self._sync_timer.stop()
+        self._report_timer.stop()
+        if self._workers:
+            for room in self.engine.get_rooms(include_archived=True):
                 self._stop_room(room['id'])
-        launcher = Path(__file__).resolve().parent / 'run_float_chat.pyw'
-        py_exe = Path(sys.executable)
-        pyw = py_exe.with_name('pythonw.exe')
-        exe = str(pyw if pyw.is_file() else py_exe)
-        creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-        try:
-            subprocess.Popen(
-                [exe, str(launcher)],
-                cwd=str(launcher.parent),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-            )
-        except OSError as exc:
-            QMessageBox.warning(self, '재시작 실패', str(exc))
+        # Keep the Qt event loop alive until worker callbacks have finished.
+        self._finish_exit()
+
+    def _finish_exit(self):
+        if self._workers:
+            QTimer.singleShot(100,self._finish_exit)
             return
         if self.mobile_server is not None:
             self.mobile_server.stop()
@@ -1944,7 +1945,7 @@ class FloatingChatWindow(QMainWindow):
 
     def _send_text(self, raw, attached=None, from_mobile=False, from_web=False, room_id=None):
         room_id = room_id or self.room_id
-        if self.engine.room_archived(room_id) is True:return
+        if getattr(self,'_closing',False) is True or self.engine.room_archived(room_id) is True:return
         self._relay_stopped_rooms.discard(room_id)
         if from_web:
             targets, cleaned = ['aily'], raw
@@ -1982,7 +1983,7 @@ class FloatingChatWindow(QMainWindow):
         cleaned = re.sub(r'^(?:\s*@[A-Za-z가-힣0-9_-]+[:,]?)+\s*', '', content).strip() or content
         prompt = f'[{display_name}] {cleaned}'
         room_id = room_id or self.room_id
-        if self.engine.room_archived(room_id) is True:return
+        if getattr(self,'_closing',False) is True or self.engine.room_archived(room_id) is True:return
         self._relay_stopped_rooms.discard(room_id)
         for target in targets:
             self._dispatch_target(target, prompt, relay_depth=0, requested_by='external:'+sender, room_id=room_id, restricted=True)
@@ -2020,7 +2021,7 @@ class FloatingChatWindow(QMainWindow):
     def _dispatch_target(self, target, prompt, relay_depth=0, return_to=None, image_path=None, from_aily=False,
                          requested_by=None, room_id=None, restricted=False):
         origin = room_id or self.room_id
-        if self.engine.room_archived(origin) is True:return
+        if getattr(self,'_closing',False) is True or self.engine.room_archived(origin) is True:return
         viewing = origin == self.room_id
         if viewing:
             include_history = self.ctx_chk.isChecked() and not from_aily
@@ -2337,21 +2338,76 @@ class FloatingChatWindow(QMainWindow):
                 )
 
     def closeEvent(self, event):
-        if self.tray.isVisible():
-            self.hide()
-            self.tray.showMessage('멀티 AI 플로팅 톡방', '트레이로 최소화되었습니다.', QSystemTrayIcon.Information, 1500)
-            event.ignore()
-        else:
-            super().closeEvent(event)
+        event.ignore()
+        self._request_exit()
+
+
+class ChatInstance:
+    """Per-user, per-install OS lock and local activation channel."""
+    def __init__(self, name=None):
+        base=QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
+        folder=Path(base)/'AILY-chat-locks';folder.mkdir(parents=True,exist_ok=True)
+        self.name=name or ('aily-chat-'+hashlib.sha256(os.path.normcase(str(Path(__file__).resolve().parent)).encode()).hexdigest()[:24])
+        self.lock=QLockFile(str(folder/(self.name+'.lock')))
+        self.lock.setStaleLockTime(0)
+        self.server=None
+        self.window=None
+
+    def acquire(self):
+        if not self.lock.tryLock(0):
+            # Startup may still be constructing the primary process. Never spawn a second.
+            for _ in range(12):
+                client=QLocalSocket()
+                client.connectToServer(self.name)
+                if client.waitForConnected(250):
+                    client.disconnectFromServer()
+                    return False
+                time.sleep(.05)
+            return False
+        self.server=QLocalServer()
+        self.server.setSocketOptions(QLocalServer.UserAccessOption)
+        QLocalServer.removeServer(self.name)
+        if not self.server.listen(self.name):
+            self.lock.unlock()
+            raise RuntimeError('톡방 단일 실행 연결을 열 수 없습니다.')
+        self.server.newConnection.connect(self.activate)
+        return True
+
+    def activate(self):
+        while self.server.hasPendingConnections():
+            sock=self.server.nextPendingConnection()
+            sock.disconnectFromServer();sock.deleteLater()
+        if self.window is not None and not self.window._closing:
+            self.window.showNormal();self.window.raise_();self.window.activateWindow()
+
+    def release(self):
+        if self.server is not None:
+            self.server.close()
+        self.lock.unlock()
 
 
 def main():
     app = QApplication(sys.argv)
-    app.setStyleSheet(DARK_QSS)  # app-wide so tray menu, popups, tooltips, message boxes are readable
+    app.setApplicationName('AILY Chat')
+    app.setStyleSheet(DARK_QSS)
     app.setQuitOnLastWindowClosed(False)
-    win = FloatingChatWindow()
-    win.show()
-    sys.exit(app.exec())
+    instance=ChatInstance()
+    if not instance.acquire():return
+    try:
+        win = FloatingChatWindow()
+        instance.window=win
+        win.show()
+        code=app.exec()
+        restart=win._restart_requested
+    finally:
+        instance.release()
+    if restart:
+        launcher=Path(__file__).resolve().parent/'run_float_chat.pyw'
+        py=Path(sys.executable);pyw=py.with_name('pythonw.exe')
+        subprocess.Popen([str(pyw if pyw.is_file() else py),str(launcher)],cwd=str(launcher.parent),
+                         stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    sys.exit(code)
 
 
 if __name__ == '__main__':

@@ -102,6 +102,8 @@ class RoomUiIsolationTests(unittest.TestCase):
         self.win._sync_timer.stop()
         self.win._report_timer.stop()
         self.win.hide()
+        # Synthetic placeholder workers are not actual QThreads; do not open an exit dialog in teardown.
+        self.win._workers.clear();self.win._worker_rooms.clear()
         self.win.close()
         self.app.processEvents()
         self.win.deleteLater()
