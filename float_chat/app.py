@@ -186,7 +186,7 @@ class AilyWorker(QThread):
     finished_reply = Signal(str, dict)   # msg_id, result
 
     def __init__(self, chat_engine, room_id, msg_id, prompt, model, include_history, workdir, space, user_requested,
-                 meeting_context=None):
+                 meeting_context=None, restricted=False):
         super().__init__()
         self.chat_engine = chat_engine
         self.room_id = room_id
@@ -198,6 +198,7 @@ class AilyWorker(QThread):
         self.space = space
         self.user_requested = user_requested
         self.meeting_context = meeting_context
+        self.restricted = restricted
 
     def run(self):
         res = self.chat_engine.run_aily(
@@ -211,6 +212,7 @@ class AilyWorker(QThread):
             space=self.space,
             user_requested=self.user_requested,
             meeting_context=self.meeting_context,
+            restricted=self.restricted,
         )
         self.finished_reply.emit(self.msg_id, res)
 
@@ -1676,9 +1678,10 @@ class FloatingChatWindow(QMainWindow):
         prompt = (
             f'지금 시각은 {now_s}입니다. 최근 톡방 대화를 바탕으로 ① 완료된 것 ② 아직 멈춰 있거나 확인이 필요한 것 '
             f'③ 지금 사용자가 결정하거나 다음에 진행할 1가지를 3~5줄로 간결하게 중간 보고하세요. '
-            f'불필요한 다른 AI 멘션은 넣지 마세요.'
+            f'불필요한 다른 AI 멘션은 넣지 마세요.\n\n'
+            + self.engine.automatic_report(room_id, max(1,int(self.engine.get_setting(room_id,'auto_report_min','0') or '0') or 60), include_excerpt=False)
         )
-        self._dispatch_target(driver, prompt, relay_depth=0, room_id=room_id)
+        self._dispatch_target(driver, prompt, relay_depth=0, room_id=room_id, requested_by="checkin", restricted=True)
 
     def _load_history(self):
         self._clear_widgets()
@@ -1921,7 +1924,7 @@ class FloatingChatWindow(QMainWindow):
             ssh_host = self.engine.get_setting(origin, 'ssh_target', '') or None
             relay_on = False
             workdir = (self.engine.get_room(origin) or {}).get('workdir') or self.workdir
-        restricted = bool(restricted or relay_depth or from_aily or requested_by not in (None,'user','owner'))
+        restricted = bool(restricted or relay_depth or from_aily or requested_by not in ('user','owner'))
         if restricted:
             mode='read-only'; ssh_host=None; use_session=False; include_history=False; relay_on=False
         models = self.engine.get_agent_models(origin)
@@ -1982,7 +1985,7 @@ class FloatingChatWindow(QMainWindow):
             self._append_if_viewing(origin, placeholder, subtitle=f'{mdl} · {space}')
             worker = AilyWorker(
                 self.engine, origin, placeholder['id'], prompt, mdl,
-                include_history, workdir, space, not restricted and requested_by=='user', meeting_context,
+                include_history, workdir, space, not restricted and requested_by=='user', meeting_context, restricted=restricted,
             )
             worker.chunk_ready.connect(self._on_chunk)
             worker.finished_reply.connect(self._on_done)

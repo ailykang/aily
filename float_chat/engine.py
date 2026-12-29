@@ -2163,8 +2163,11 @@ class FloatChatEngine:
         local_api_url=None,
         user_requested=False,
         meeting_context=None,
+        restricted=False,
     ):
         t0 = time.monotonic()
+        if restricted:
+            include_history=False; meeting_context=None; user_requested=False
         history_msgs = []
         if include_history:
             for m in self.list_messages(room_id, limit=6, sender='user'):
@@ -2206,12 +2209,13 @@ class FloatChatEngine:
             'room_id': room_id,
             'workdir': str(workdir or DEFAULT_WORKDIR),
             'space': space if space in AILY_SPACES else 'auto',
-            'use_control': True,
-            'use_memory': True,
-            'use_index': True,
-            'use_skills': True,
+            'use_control': not restricted,
+            'use_memory': not restricted,
+            'use_index': not restricted,
+            'use_skills': not restricted,
+            'restricted_room': bool(restricted),
             'allow_memory_write': user_requested,
-            'agents': agent_roles(),
+            'agents': {} if restricted else agent_roles(),
         }
         if meeting_context and space != 'personal':
             local_payload['meeting_context'] = redact(meeting_context)

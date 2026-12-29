@@ -249,7 +249,7 @@ class FloatChatEngineV2Tests(unittest.TestCase):
             ssh.assert_not_called()
             cu.assert_not_called()
             # Only a direct owner call may use SSH; relays remain blocked even in work mode.
-            app.FloatingChatWindow._dispatch_target(win, 'ssh', 'hostname', relay_depth=0)
+            app.FloatingChatWindow._dispatch_target(win, 'ssh', 'hostname', relay_depth=0, requested_by='user')
             win.mode_cb.currentData.return_value = 'work'
             app.FloatingChatWindow._dispatch_target(win, 'ssh', 'hostname', relay_depth=1)
             self.assertEqual(ssh.call_count, 1)
@@ -323,6 +323,41 @@ class FloatChatEngineV2Tests(unittest.TestCase):
             app.FloatingChatWindow._dispatch_target(win,'codex','relay child',requested_by='claude',relay_depth=1)
             self.assertEqual(worker.call_args.args[8],'read-only')
             self.assertFalse(win._relay_allowed['fixture-agent'])
+
+    def test_checkin_explicit_restricted_origin(self):
+        import app
+        win=MagicMock();win.room_id='main';win._worker_rooms={};win.engine.get_setting.side_effect=lambda room,key,default='': 'codex' if key=='report_driver' else '0';win.engine.automatic_report.return_value='fixture report'
+        for manual in (False,True):
+            app.FloatingChatWindow._run_proactive_checkin(win,manual=manual,room_id='main')
+            kwargs=win._dispatch_target.call_args.kwargs
+            self.assertEqual(kwargs['requested_by'],'checkin')
+            self.assertTrue(kwargs['restricted'])
+
+    def test_aily_restricted_no_private_context_and_owner_preserved(self):
+        self.engine._aily_runner=None
+        self.engine.add_message(self.room_id,'user','user','PRIVATE FIXTURE')
+        with patch.object(eng,'_read_aily_key',return_value='synthetic-key'), patch.object(eng._OPENER,'open',side_effect=eng.urllib.error.URLError('test')) as op:
+            self.engine.run_aily(self.room_id,'test',restricted=True,user_requested=True,meeting_context='PRIVATE FIXTURE')
+            b=json.loads(op.call_args.args[0].data)
+            self.assertEqual(b['history'],[]);self.assertEqual(b['agents'],{});self.assertNotIn('meeting_context',b)
+            for k in ('use_control','use_memory','use_index','use_skills','allow_memory_write'):self.assertFalse(b[k])
+            self.assertTrue(b['restricted_room'])
+            self.engine.run_aily(self.room_id,'test',user_requested=True)
+            b=json.loads(op.call_args.args[0].data)
+            for k in ('use_control','use_memory','use_index','use_skills','allow_memory_write'):self.assertTrue(b[k])
+            self.assertFalse(b['restricted_room'])
+
+    def test_restricted_aily_server_never_calls_global_retrieval_or_commands(self):
+        import aily_local_ai_v04 as local
+        handler=MagicMock()
+        with patch.object(local.agent,'classify_intent') as classify, patch.object(local.agent,'execute_nl_command') as execute, patch.object(local.idx,'search_index') as index, patch.object(local,'wait_turn'), patch.object(local,'ACTIVE',None), patch.object(local,'JOBS',{}), patch.object(local,'remote',return_value={'ctx':4096}), patch.object(local,'api') as api, patch.object(local.agent,'build_system_prompt') as sys_prompt, patch.object(local.agent,'match_knowledge_terms') as knowledge, patch.object(local,'resume_projects') as projects, patch.object(local,'memory_rows') as memories:
+            import io
+            api.return_value=io.BytesIO(b'data: [DONE]\n\n')
+            local._api_stream(handler,{'room_id':'test','prompt':'HQ memory list','restricted_room':True,'use_hq':True,'use_index':True,'use_memory':True,'use_skills':True,'allow_memory_write':True,'meeting_context':'PRIVATE','history':[{'role':'user','content':'PRIVATE'}]})
+            for mock in (classify,execute,index,sys_prompt,knowledge,projects,memories):mock.assert_not_called()
+            api.assert_called_once()
+            body=api.call_args.args[1]
+            self.assertNotIn('PRIVATE',str(body))
 
     def test_external_never_inherits_owner_work_mode_or_session(self):
         self.engine.run_cli_direct(self.room_id,'a','codex',self.tmp.name,'owner',mode='work')

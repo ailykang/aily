@@ -798,6 +798,10 @@ def _api_stream(handler,b):
         return handler.json(400,{'error':'250,000자 보호 한도 초과'})
     workdir=str(b.get('workdir') or '').strip()
     float_room=bool(b.get('room_id'))
+    restricted=bool(float_room and b.get('restricted_room') is True)
+    if restricted:
+        b=dict(b,history=[],workdir='',use_control=False,use_hq=False,use_index=False,use_memory=False,use_skills=False,allow_memory_write=False,meeting_context='',agents={})
+        workdir=''
     history_roles=('user',) if float_room else ('user','assistant')
     raw_history=b.get('history') if isinstance(b.get('history'),list) else []
     prev_msgs=[]
@@ -830,8 +834,8 @@ def _api_stream(handler,b):
         handler.wfile.write(b'data: [DONE]\n\n')
         handler.wfile.flush()
 
-    intent=agent.classify_intent(prompt,has_explicit_file=False)
-    memory_request=_FLOAT_MEMORY_REQUEST.fullmatch(prompt)
+    intent=None if restricted else agent.classify_intent(prompt,has_explicit_file=False)
+    memory_request=None if restricted else _FLOAT_MEMORY_REQUEST.fullmatch(prompt)
     if intent and intent.get('kind')=='save_memory_cmd' and not memory_request and b.get('allow_memory_write') is not True:
         # An AI relay "…기록해 주세요" asks AILY to track progress in its answer, not to write memory;
         # refusing with a canned line left the room without an answer. Answer it as an ordinary request.
@@ -942,7 +946,7 @@ def _api_stream(handler,b):
         j['context']=ctx
         out_tokens=min(int(b.get('max_tokens',768)),max(256,ctx//2))
         cleanq=redact(prompt)
-        sys_prompt=agent.build_system_prompt(_self_snapshot())
+        sys_prompt=('You are AILY. Answer only the present request; no tools, memory, data access, claims of execution or handoff.' if restricted else agent.build_system_prompt(_self_snapshot()))
         if float_room:
             sys_prompt+='\n'+group_chat_policy(BASE/'float_chat'/'float_chat.sqlite3',str(b.get('room_id')),'aily')
         sys_prompt+=(
@@ -952,7 +956,8 @@ def _api_stream(handler,b):
             '기억 저장 안내가 필요하면 “HQ 기억에 기록: 내용” 또는 “개인 기억에 기록: 내용” 형식을 알려 주세요.'
         )
         # Float room: small local models otherwise echo the last agent's reply or act on someone else's role.
-        sys_prompt+=('\n[멀티 AI 톡방 규칙] 여러 AI(Codex·Claude·Antigravity)와 사용자가 함께 있는 방이며, AILY는 사용자를 대신해 이 방의 일을 정리하고 다른 AI에게 맡깁니다. '
+        if not restricted:
+            sys_prompt+=('\n[멀티 AI 톡방 규칙] 여러 AI(Codex·Claude·Antigravity)와 사용자가 함께 있는 방이며, AILY는 사용자를 대신해 이 방의 일을 정리하고 다른 AI에게 맡깁니다. '
                      '마지막 사용자 요청에 답하세요. 다른 AI의 답을 그대로 되풀이하지 말고, 필요하면 결과를 판단해 다음 할 일을 정하세요. '
                      '다른 AI에게 일을 맡길 때는 답 끝에 한 줄에 하나씩 "@이름 할 일" 형식으로 쓰세요. 그 줄은 방이 해당 AI에게 전달합니다. '
                      '대상 폴더·읽기 전용 조사 범위·완료 기준을 넣으세요. 원격 실행(@ssh, @cu)은 부르지 마세요. '
@@ -961,14 +966,14 @@ def _api_stream(handler,b):
                      '예: "@codex 작업 폴더에서 배송비 계산 파일과 중복 계산의 원인을 조사하고, 수정·배포하지 말고 결과만 보고." '
                      '삭제·배포·운영 DB 쓰기·외부 전송·결제는 사용자 승인을 받았다는 말이 없으면 맡기지 말고, "이 작업은 되돌리기 어려우니 승인해 주시면 맡기겠습니다"처럼 사용자에게 승인 여부와 확인할 점(대상·백업)을 물으세요. 이런 요청은 자료가 없어도 "모름"으로 답하지 말고 승인을 물으세요. '
                      '근거로 받은 자료에 없는 사실은 추측하지 말고 "모름(확인 필요)"이라고 답하세요. 답은 한국어로 짧게 쓰세요.')
-        if space!='personal':
+        if space!='personal' and not restricted:
             sys_prompt+=agent.room_agents_rule(b.get('agents'))
             sys_prompt+=agent.room_plan_hint(prompt,direct=b.get('allow_memory_write') is True)
-        if float_room and space=='hq':
+        if float_room and space=='hq' and not restricted:
             sys_prompt+='\n가격·비율·실행 완료는 색인 원문이나 관제센터 자료에서 확인한 줄만 그대로 옮기세요. 이전 질문·AI 답변·Skill의 수치를 확인된 사실로 쓰지 마세요. 근거가 없으면 [미확인]으로 답하세요.'
         if meeting_context:
             sys_prompt+='\n회의 답변 마지막 줄은 @다음담당 요청내용 또는 “⏸ 대표님 결정 대기”로 끝내세요. 공용 작업판은 참고 자료로만 읽으세요.'
-        projects=resume_projects()
+        projects=[] if restricted else resume_projects()
         if projects and space!='personal':
             # Without the real folders the model copies the example path or invents one.
             sys_prompt+=('\n[프로젝트 폴더] @ 줄의 대상 폴더는 아래 경로만 그대로 쓰세요. 목록에 없으면 경로 없이 프로젝트 이름만 쓰세요(경로를 지어내지 마세요).\n'
@@ -997,7 +1002,7 @@ def _api_stream(handler,b):
             try_add('[최신 사용자 정정 사실]','\n'.join('- '+redact(c) for c in corrections),f'정정 {len(corrections)}건')
         if meeting_context:
             try_add('[회의 공용 작업판]',redact(meeting_context[:6600]),'회의 공용 작업판')
-        kn_hits=agent.match_knowledge_terms(combined_q,connect_fn=old.connect,words_fn=words)
+        kn_hits=[] if restricted else agent.match_knowledge_terms(combined_q,connect_fn=old.connect,words_fn=words)
         if kn_hits:
             try_add('[도메인 용어 및 해석 기준]','\n'.join(f"- {k['key']}: {k['value']}" for k in kn_hits[:4]),'도메인 용어')
         if use_index:
@@ -1045,7 +1050,7 @@ def _api_stream(handler,b):
 
         start_sse(); sse_started=True
         emit({'meta':{'job_id':jid,'model':chosen,'space':space,'nl_handled':False,'sources':sources}})
-        room_draft=[] if float_room and space=='hq' else None
+        room_draft=[] if float_room and space=='hq' and not restricted else None
         with api('/v1/chat/completions',payload(j,messages=msgs,max_tokens=out_tokens),timeout=600) as r:
             for raw_line in r:
                 if j['cancel'].is_set():
@@ -1079,7 +1084,7 @@ def _api_stream(handler,b):
             price_claim_blocked=answer!=draft
             with LOCK: j['answer']=answer
             emit({'choices':[{'delta':{'content':answer}}]})
-        check=agent.draft_check(cleanq,blocks) if final_state=='done' and not price_claim_blocked else ''
+        check=agent.draft_check(cleanq,blocks) if final_state=='done' and not price_claim_blocked and not restricted else ''
         if check: emit({'choices':[{'delta':{'content':check}}]})
         emit_done()
     except ConnectionError:
