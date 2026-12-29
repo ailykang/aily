@@ -107,7 +107,15 @@ def agent_rooms(agent):
     return list(DEFAULT_TOKEN_ROOMS)
 
 
-def can_access_room(agent, room_id):
+def can_access_room(agent, room_id, db_path=None):
+    # Rooms made by the owner web tool remain private until a separate explicit
+    # invitation/permission lifecycle is introduced. Legacy wildcard grants
+    # continue to cover existing legacy rooms; they do not silently expand here.
+    if db_path is not None:
+        with _connect(db_path) as conn:
+            flag = conn.execute("SELECT value FROM room_settings WHERE room_id=? AND key='owner_tools_private'", (room_id,)).fetchone()
+        if flag and flag[0] == '1':
+            return False
     allowed = agent_rooms(agent)
     return allowed is None or room_id in allowed
 
@@ -233,14 +241,14 @@ def make_handler(
             if path == "/api/ext/rooms":
                 with _connect(db_path) as conn:
                     rows = conn.execute("SELECT id, name, workdir, created FROM rooms ORDER BY created ASC").fetchall()
-                rooms = [dict(r) for r in rows if can_access_room(agent, r["id"])]
+                rooms = [dict(r) for r in rows if can_access_room(agent, r["id"], db_path)]
                 return self._json(200, {"rooms": rooms})
 
             parts = [p for p in path.split("/") if p]
             # /api/ext/rooms/<room_id>/messages
             if len(parts) == 5 and parts[:3] == ["api", "ext", "rooms"] and parts[4] == "messages":
                 room_id = parts[3]
-                if not can_access_room(agent, room_id):
+                if not can_access_room(agent, room_id, db_path):
                     return self._json(403, {"error": "room_forbidden"})
                 try:
                     limit = max(1, min(100, int((qs.get("limit") or ["30"])[0])))
@@ -290,7 +298,7 @@ def make_handler(
                 return self._json(404, {"error": "not_found"})
 
             room_id = parts[3]
-            if not can_access_room(agent, room_id):
+            if not can_access_room(agent, room_id, db_path):
                 return self._json(403, {"error": "room_forbidden"})
             try:
                 length = int(self.headers.get("Content-Length") or "0")

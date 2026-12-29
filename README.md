@@ -211,3 +211,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 ## License
 
 See [LICENSE](LICENSE).
+
+## Room workspace beta
+
+The optional mobile web console now includes room creation, naming, team roles, Markdown documents, and scoped guest invitations. See [beta guide and security notes](docs/ROOM_WORKSPACE_BETA.md). Existing Windows desktop and local memory behavior is unchanged.

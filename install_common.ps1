@@ -1,7 +1,7 @@
 ﻿$RuntimeFiles = @('aily_config.py','aily_config.example.json','aily_launcher.pyw','aily_local_ai_v03.py',
     'aily_local_ai_v04.py','aily_index_v05.py','aily_tools_v07.py','aily_exec_v07.py','aily_orch_v08.py',
     'aily_agent_v09.py','float_chat/app.py','float_chat/engine.py','float_chat/computer_use.py',
-    'float_chat/mobile_server.py','float_chat/run_float_chat.pyw','float_chat/run_float_chat.bat')
+    'float_chat/room_tools.py','float_chat/mobile_server.py','float_chat/run_float_chat.pyw','float_chat/run_float_chat.bat')
 
 function Check-Native([string]$step) {
     if ($LASTEXITCODE -ne 0) { throw "$step (종료 코드 $LASTEXITCODE)" }

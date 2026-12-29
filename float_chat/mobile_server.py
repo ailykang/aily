@@ -4,11 +4,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
 import secrets
+import sqlite3
 import threading
 import urllib.parse
 from pathlib import Path
 
 from aily_config import CONFIG
+from room_tools import RoomTools, RoomToolError
 
 BASE_DIR = Path(__file__).resolve().parent
 TOKEN_FILE = BASE_DIR / 'mobile_access.key'
@@ -31,43 +33,232 @@ MOBILE_HTML = r"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>멀티 AI 플로팅 톡방 · 모바일</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: #0f172a; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif; height: 100dvh; display: flex; flex-direction: column; }
-  header { background: #1e293b; border-bottom: 1px solid #334155; padding: 10px 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  header h1 { font-size: 15px; font-weight: 700; flex: 1; color: #f8fafc; }
-  #roomSel { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 8px; padding: 6px 8px; font-size: 12px; max-width: 46%; }
-  .hbtn { background: #334155; color: #f1f5f9; border: 1px solid #475569; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; }
-  .hbtn.stop { background: #991b1b; border-color: #dc2626; }
-  .hbtn.report { background: #0f766e; border-color: #14b8a6; }
-  #feed { flex: 1; overflow-y: auto; padding: 10px 10px 14px; display: flex; flex-direction: column; gap: 8px; }
-  .msg { max-width: 90%; padding: 8px 11px; border-radius: 12px; border: 1px solid #334155; background: #1e293b; word-break: break-word; white-space: pre-wrap; font-size: 14px; line-height: 1.45; }
-  .msg.user { align-self: flex-end; background: #1d4ed8; border-color: #3b82f6; color: #fff; }
-  .msg.system { align-self: center; max-width: 95%; background: #162032; color: #94a3b8; font-size: 12px; }
-  .meta { font-size: 11px; font-weight: 700; margin-bottom: 4px; display: flex; justify-content: space-between; gap: 10px; }
-  .time { color: #94a3b8; font-weight: 400; }
-  .bar { background: #1e293b; border-top: 1px solid #334155; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-  .chips { display: flex; gap: 5px; overflow-x: auto; padding-bottom: 2px; }
-  .chip { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 14px; padding: 4px 9px; font-size: 12px; white-space: nowrap; }
-  .inrow { display: flex; gap: 6px; }
-  textarea { flex: 1; background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 10px; padding: 8px 10px; font-size: 14px; resize: none; height: 46px; }
-  .send { background: #2563eb; color: #fff; border: none; border-radius: 10px; padding: 0 16px; font-size: 14px; font-weight: 700; }
-  #status { font-size: 11px; color: #94a3b8; text-align: center; padding: 2px 0; }
+  :root {
+    color-scheme:light; --paper:#fff; --canvas:#f4f6f9; --ink:#19243a; --muted:#637083;
+    --line:#e3e8ef; --accent:#1762db; --accent-soft:#e5efff; --soft:#edf1f6;
+    --danger:#a7323d; --gutter:24px; --rail:244px;
+    font-family:SUIT,"SUIT Variable","Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased; font-size:15px;
+  }
+  * {box-sizing:border-box}
+  body {margin:0; height:100vh; height:100dvh; overflow:hidden; color:var(--ink); background:var(--canvas);
+    display:grid; grid-template-columns:var(--rail) minmax(0,1fr); grid-template-rows:auto minmax(0,1fr) auto}
+  button,select,textarea {font:inherit;color:inherit}
+  button,select {cursor:pointer}
+  button:focus-visible, select:focus-visible, textarea:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+  button:disabled {opacity:.55; cursor:not-allowed}
+  .rail {grid-column:1;grid-row:1/-1;display:flex;flex-direction:column; min-height:0; min-width:0;
+    background:var(--paper);border-right:1px solid var(--line);padding:30px 18px 18px}
+  .rail-brand {padding:0 10px 26px}
+  .brand {font-size:23px;font-weight:800;letter-spacing:-1px;line-height:1.15}
+  .brand-sub {font-size:12px;color:var(--muted);margin-top:7px}
+  .rail-title {font-size:12px;font-weight:700;color:var(--muted);margin:0 10px 10px}
+  .room-nav {display:flex;flex-direction:column;gap:3px;overflow:auto}
+  .room-nav button {width:100%;min-height:48px;text-align:left;border:none;background:none;
+    border-radius:9px;padding:0 12px;color:#526074;font-size:14px;font-weight:600;display:flex;align-items:center;gap:10px;overflow-wrap:anywhere}
+  .room-nav button::before {content:"";display:block;width:8px;height:8px;background:#b2bcc9;border-radius:50%;flex:none}
+  .room-nav button[aria-current="true"] {background:var(--accent-soft);color:#1655b5;font-weight:750}
+  .room-nav button[aria-current="true"]::before {background:var(--accent)}
+  .room-nav button:hover:not([aria-current="true"]) {background:var(--soft)}
+  header {grid-column:2;grid-row:1;background:var(--paper);border-bottom:1px solid var(--line);
+    display:flex;align-items:center;justify-content:space-between;gap:20px;padding:20px var(--gutter) 18px;min-width:0}
+  .header-title {display:flex; flex-direction:column;gap:7px;min-width:0}
+  header h1 {font-size:24px;line-height:1.2;font-weight:780;letter-spacing:-.65px;margin:0}
+  .room-picker {display:none}
+  .actions {display:flex;gap:7px;align-items:center;flex-wrap:wrap; justify-content:flex-end}
+  .hbtn {border:1px solid var(--line);background:var(--paper);color:#435063;border-radius:8px;
+    padding:0 13px;min-height:42px;font-size:13px;font-weight:670;white-space:nowrap}
+  .hbtn:hover {background:var(--soft)}
+  .hbtn.report {color:var(--accent);background:#f0f5ff;border-color:#d8e5fa}
+  .hbtn.stop {color:var(--danger);background:#fff;border-color:#edd5d8}
+  #feed {grid-column:2;grid-row:2;min-width:0;min-height:0;overflow-y:auto;overscroll-behavior:contain;
+    padding:28px max(var(--gutter),calc((100% - 890px)/2)) 28px; display:flex;flex-direction:column;gap:24px}
+  .msg {align-self:flex-start;max-width:min(100%, 760px);min-width:0;flex:none;
+    padding:0;background:transparent;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;line-height:1.65}
+  .msg .bubble {background:#fff;border:1px solid #e4e9f0;border-radius:3px 15px 15px 15px;padding:14px 17px}
+  .msg.user {align-self:flex-end;max-width:min(86%,660px)}
+  .msg.user .bubble {background:var(--accent);border:1px solid var(--accent);color:#fff;border-radius:15px 3px 15px 15px}
+  .msg.system {align-self:center;text-align:center;max-width:100%;width:fit-content;font-size:12px;line-height:1.5;color:var(--muted)}
+  .msg.system .bubble {background:transparent;border:none;padding:0 6px}
+  .msg.system .sender::before {display:none}
+  .msg.system .meta {justify-content:center;font-size:11px;font-weight:600;margin-bottom:4px}
+  .meta {font-size:13px;font-weight:720;margin-bottom:7px;display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:0 2px}
+  .msg.user .meta {justify-content:flex-end}
+  .time {color:var(--muted);font-size:12px;font-weight:500}
+  .sender {display:inline-flex;align-items:center;gap:7px;color:var(--ink);font-weight:730}
+  .sender::before {content:"";height:9px;width:9px;border-radius:50%;background:var(--sender,#8a98aa);flex:none}
+  .msg.user .sender::before {display:none}
+  .bar {grid-column:2;grid-row:3;min-width:0;background:var(--paper);border-top:1px solid var(--line);
+    padding:13px max(var(--gutter),calc((100% - 890px)/2)) max(14px,env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:9px}
+  .status-line {display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px;min-width:0}
+  #status {font-size:12px;overflow-wrap:anywhere}
+  #status::before {content:"";display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:6px;background:#8091a5;vertical-align:2px}
+  #status[data-state="ok"]::before {background:#26824e}
+  #status[data-state="error"]::before {background:var(--danger)}
+  .chips {display:flex;gap:6px;overflow-x:auto;scrollbar-width:thin;padding:0 2px 4px;min-width:0}
+  .chip {flex:none;background:#f1f4f8;border:1px solid #e8edf3;color:#485971;
+    padding:0 11px;min-height:44px;border-radius:8px;font-size:12px;font-weight:650;white-space:nowrap}
+  .chip:hover {background:var(--accent-soft);color:#1655b5}
+  .inrow {display:flex;align-items:stretch;gap:8px;min-width:0}
+  textarea {flex:1;min-width:0;min-height:52px;background:#f7f9fc;border:1px solid #dce3ed;
+    border-radius:12px;padding:13px 14px;font-size:15px;line-height:1.5;resize:none;height:62px}
+  textarea::placeholder {color:#68788c}
+  .send {background:var(--accent);color:#fff;border:none;border-radius:10px;min-width:73px;padding:0 15px;font-size:15px;font-weight:740}
+  .send:hover {background:#1252be}
+  /* Override only the presentation of the unmodified Mac owner approval panel. */
+  #windows-jobs-panel {background:var(--paper)!important;color:var(--ink)!important;border:1px solid var(--line)!important;
+    border-radius:16px!important;padding:24px!important;max-width:760px!important;box-shadow:0 15px 60px #19243a29}
+  #windows-jobs-panel h2 {font-size:21px;line-height:1.4;letter-spacing:-.5px;margin:0 0 12px}
+  #windows-jobs-panel h3 {font-size:16px;margin:0 0 6px}
+  #windows-jobs-panel p {color:var(--muted)!important}
+  #windows-jobs-panel article {border-color:var(--line)!important;border-radius:10px!important}
+  #windows-jobs-panel pre {background:var(--canvas)!important;color:var(--ink)!important;border-radius:6px!important;font-family:inherit}
+  #windows-jobs-panel select {min-height:40px;border:1px solid var(--line);background:white;border-radius:8px}
+  @media(max-width:900px) {
+    :root{--gutter:16px}
+    body {grid-template-columns:minmax(0,1fr)}
+    .rail {display:none}
+    header,#feed,.bar {grid-column:1}
+    header {padding-top:max(13px,env(safe-area-inset-top));padding-bottom:12px;display:block}
+    header h1 {font-size:22px}
+    .header-title {flex-direction:row;align-items:center;justify-content:space-between;gap:10px;margin-bottom:13px}
+    .room-picker {display:block;min-width:0;max-width:49%}
+    #roomSel {width:100%;max-width:100%;min-height:44px;background:var(--soft);border:none;border-radius:8px; padding:0 9px;font-size:14px;font-weight:700}
+    .actions {justify-content:flex-start;gap:6px}
+    .hbtn { min-height:44px;padding:0 11px;font-size:12px}
+    #feed {padding-top:20px;padding-bottom:20px;gap:20px}
+    .msg{max-width:100%;font-size:14px}
+    .msg.user {max-width:91%}
+    .msg .bubble{padding:12px 14px}
+    .bar{padding-top:10px;gap:6px}
+    .status-line{font-size:11px}
+    textarea {font-size:16px;height:56px}
+    .send{min-width:62px}
+    #windows-jobs-panel {padding:18px!important}
+  }
+  @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+
+  /* Messenger direction: compact thread rhythm, quiet avatar rail, familiar composer. */
+  :root {--canvas:#edf3f9;--accent:#246bbb;--accent-soft:#e8f1fc;--ink:#202a37;--rail:292px;--gutter:24px}
+  .rail {padding:26px 12px 18px}
+  .rail-brand {padding:0 12px 26px}
+  .brand {font-size:24px}
+  .brand-sub {font-size:13px}
+  .rail-title{font-size:14px;color:var(--ink);margin:0 12px 11px;font-weight:750}
+  .room-nav {gap:3px}
+  .room-nav button {position:relative;min-height:60px;padding:8px 12px;gap:12px;border-radius:12px;color:var(--ink);font-size:15px}
+  .room-nav button::before{content:attr(data-initial);background:#e9eef4;color:#64768a;border-radius:14px;width:39px;height:39px;display:grid;place-items:center;font-weight:800;font-size:16px}
+  .room-nav button[aria-current="true"]::before{background:#d0e3fa;color:#225eab}
+  .room-nav button[aria-current="true"]{background:#eff5fd;color:#1655a7}
+  header {padding:13px var(--gutter);min-height:68px}
+  .header-title {flex-direction:row;align-items:center;gap:10px}
+  header h1{font-size:21px;letter-spacing:-.5px}
+  .room-avatar {width:42px;height:42px;border-radius:14px;display:grid;place-items:center;background:#e3ebf6;color:#265a9c;font-size:18px;font-weight:800;flex:none}
+  .header-name{min-width:0}
+  .header-name small{display:block;color:var(--muted);font-size:12px;margin-top:4px}
+  .hbtn{min-height:40px;border-radius:20px;padding:0 14px}
+  #feed {gap:14px;padding-top:22px;padding-bottom:22px}
+  .msg {display:grid;grid-template-columns:34px minmax(0,1fr);column-gap:9px;row-gap:4px;max-width:min(84%,730px);font-size:14px;line-height:1.6}
+  .msg>.avatar{grid-column:1;grid-row:1/3;width:34px;height:34px;border-radius:12px;display:grid;place-items:center;background:#fff;color:#394863;font-size:14px;font-weight:750;box-shadow:0 0 0 1px #dce5ef inset}
+  .msg .meta{grid-column:2;grid-row:1;gap:5px 10px;padding:0;margin:0;font-size:12px;line-height:1.45}
+  .msg .sender{font-weight:750}
+  .msg .sender::before{display:none}
+  .msg .bubble{grid-column:2;grid-row:2;padding:10px 13px;line-height:1.58;border:none;box-shadow:0 1px 2px #243b5720;border-radius:4px 15px 15px 15px}
+  .msg.user {display:flex;flex-direction:column;align-self:flex-end;max-width:min(79%,660px);gap:4px}
+  .msg.user .avatar{display:none}
+  .msg.user .bubble{background:#dceafd;border:1px solid #cddff5;color:#1c3659;box-shadow:none;border-radius:15px 4px 15px 15px}
+  .msg.user .meta{justify-content:flex-end}
+  .msg.system{display:flex;flex-direction:row;align-items:center;justify-content:center;gap:6px;background:#dfe7f0;color:#647286;border-radius:18px;padding:5px 11px;box-shadow:none;margin:4px auto}
+  .msg.system .bubble{padding:0;background:none;box-shadow:none;border:none;font-size:11px;line-height:1.35}
+  .msg.system .avatar,.msg.system .sender{display:none}
+  .msg.system .meta{margin:0;font-size:10px;white-space:nowrap}
+  .msg.system .time{font-size:10px}
+  .bar{gap:7px;padding-top:9px;padding-bottom:max(12px,env(safe-area-inset-bottom))}
+  .status-line{font-size:11px}
+  .chips{gap:5px;padding:0 0 3px}
+  .chip{background:transparent;border:1px solid #dce4ed;border-radius:17px;padding:0 10px;min-height:36px;color:#42566e;font-size:12px}
+  .inrow{gap:7px;align-items:center}
+  .compose-field{display:flex;flex:1;min-width:0;align-items:center;border:1px solid #e0e6ec;background:#f5f7fa;border-radius:24px;padding:2px 5px 2px 12px}
+  .compose-field:focus-within{border-color:#90b7ea}
+  textarea{background:transparent;border:none;min-height:46px;height:46px;padding:11px 5px 9px;font-size:15px;outline:none!important}
+  .mention-toggle{width:40px;height:40px;flex:none;border-radius:50%;border:none;color:#456585;background:#e6edf5;font-size:21px;font-weight:700}
+  .send{width:48px;height:48px;min-width:48px;padding:0;border-radius:50%;display:grid;place-items:center;font-size:20px}
+  .send svg{width:22px;height:22px}
+  .send:focus-visible,.mention-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  .chips[hidden]{display:none}
+  @media(max-width:900px){
+    :root{--gutter:14px}
+    header{min-height:0;padding:9px 14px 8px}
+    .header-title{margin-bottom:7px;gap:8px}
+    .room-avatar{display:none}
+    header h1{font-size:20px}
+    .header-name small{display:none}
+    #roomSel{min-height:44px;border-radius:20px;padding:0 12px}
+    .actions{gap:6px;justify-content:flex-start}
+    .hbtn{min-height:44px;padding:0 12px;border-radius:20px}
+    #feed{padding-top:16px;padding-bottom:14px;gap:13px}
+    .msg{grid-template-columns:28px minmax(0,1fr);gap:4px 6px;max-width:92%;font-size:14px}
+    .msg>.avatar{width:28px;height:28px;border-radius:9px;font-size:12px}
+    .msg .bubble{padding:9px 12px}
+    .msg.user{max-width:86%}
+    .msg.system{max-width:100%}
+    .msg.system .bubble{padding:0}
+    .bar{padding-top:7px;gap:6px}
+    textarea{font-size:16px;height:44px;min-height:44px}
+    .chip{min-height:44px}
+    .send{width:46px;height:46px;min-width:46px}
+    .mention-toggle{width:44px;height:44px}
+  }
+.workspace-edit{font:inherit;font-size:24px;font-weight:800;color:inherit;border:0;background:transparent;text-align:left;cursor:pointer;padding:0;max-width:100%;overflow-wrap:anywhere}.workspace-edit span{font-size:14px;color:#576c82}
+
+/* Owner room tools: native modal with contained scroll, no new execution surface. */
+.tool-dialog { border:0;border-radius:18px;background:#fff;color:#16273f;position:fixed;inset:0;margin:auto;width:min(480px,calc(100vw - 24px));max-height:calc(100dvh - 32px);padding:20px;overflow:auto;box-shadow:0 18px 80px #0d274441; }
+.tool-dialog::backdrop{background:#12243f66}
+.tool-dialog[open]{display:flex;flex-direction:column;gap:14px}
+.tool-title{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.tool-title h2{font-size:19px;margin:0}.tool-dialog p{font-size:13px;line-height:1.55;color:#4a5971}
+.tool-close{border:0;background:#eef3f9;border-radius:10px;font-size:20px;width:40px;height:40px;cursor:pointer}
+.tool-panel{display:flex;flex-direction:column;gap:12px}.tool-panel[hidden]{display:none}
+.tool-panel label{display:flex;flex-direction:column;gap:5px;font-size:13px;font-weight:700}
+.tool-panel input,.tool-panel textarea,.tool-panel select{font:inherit;font-weight:400;width:100%;border:1px solid #c5d1df;border-radius:8px;padding:10px;background:#fff;color:#16273f}
+.tool-panel textarea{min-height:156px;resize:vertical}
+.tool-list{display:flex;flex-direction:column;gap:5px;min-height:24px}
+.tool-item{width:100%;border:1px solid #dbe3eb;background:#f7f9fc;text-align:left;padding:12px;border-radius:9px;cursor:pointer;min-height:44px;color:#173b70;overflow-wrap:anywhere;font:inherit;font-size:14px}
+.tool-primary{border:0;border-radius:10px;background:#235eb3;color:white;min-height:44px;font-size:14px;font-weight:700;cursor:pointer}
+.tool-primary:disabled{opacity:.45;cursor:wait}
+.tool-status{font-size:12px;min-height:18px;color:#425a74}
+.tool-status[data-error=true]{color:#a12e37}
+.doc-card{border:1px solid #c8d6e7;background:#fff;color:#235eb3;border-radius:10px;text-align:left;min-height:44px;padding:10px 14px;font-size:13px;cursor:pointer;overflow-wrap:anywhere;max-width:100%;white-space:normal}
+.doc-card small{display:block;color:#425a74;margin-top:5px}
+@media(max-width:520px){.actions{flex-wrap:wrap}.tool-dialog{padding:16px}}
 </style>
 </head>
 <body>
+<aside class="rail" aria-label="대화방 목록">
+  <div class="rail-brand"><button type="button" id="workspaceTitle" class="brand workspace-edit" onclick="openTools('workspace')" title="워크스페이스 이름 변경">AILY <span aria-hidden="true">✎</span></button><div class="brand-sub">나의 AI 협업 공간</div></div>
+  <p class="rail-title">대화방</p><nav id="roomNav" class="room-nav" aria-label="대화방"></nav>
+</aside>
 <header>
-  <h1>💬 멀티 AI 톡방</h1>
-  <select id="roomSel" onchange="changeRoom()"></select>
-  <button class="hbtn report" onclick="triggerReport()">📋 중간보고</button>
-  <button class="hbtn stop" onclick="stopAll()">■ 이 방 중지</button>
+  <div class="header-title"><span class="room-avatar" id="roomAvatar" aria-hidden="true">A</span><div class="header-name"><h1 id="roomTitle">멀티 AI 톡방</h1><small id="workspaceSubtitle">AILY 협업 대화</small></div>
+    <div class="room-picker"><select id="roomSel" aria-label="대화방 선택" onchange="changeRoom()"></select></div>
+  </div>
+  <div class="actions">
+    <button class="hbtn" type="button" onclick="openTools('room')">+ 방 만들기</button>
+    <button class="hbtn" type="button" onclick="openTools('name')" aria-label="대화방 및 공간 이름 설정">이름 설정</button>
+    <button class="hbtn" type="button" onclick="openTools('team')">구성원</button>
+    <button class="hbtn" type="button" onclick="openTools('docs')">문서</button>
+  <button class="hbtn report" onclick="triggerReport()">중간보고</button>
+  <button class="hbtn stop" onclick="stopAll()">이 방 중지</button>
+  </div>
 </header>
-<div id="feed"></div>
+<main id="feed" aria-label="대화 메시지"></main>
 <div class="bar">
-  <div id="status">연결 중...</div>
-  <div class="chips">
+  <div class="status-line"><div id="status" role="status" aria-live="polite" data-state="waiting">연결 중...</div></div>
+  <div class="chips" id="mentions" hidden>
     <button class="chip" onclick="addTag('@aily')">@aily</button>
     <button class="chip" onclick="addTag('@codex')">@codex</button>
     <button class="chip" onclick="addTag('@claude')">@claude</button>
@@ -77,15 +268,69 @@ MOBILE_HTML = r"""<!DOCTYPE html>
     <button class="chip" onclick="addTag('@all')">@all</button>
   </div>
   <div class="inrow">
-    <textarea id="txt" placeholder="@aily / @codex / @claude / @agy / @ssh ..."></textarea>
-    <button class="send" onclick="sendMsg()">전송</button>
+    <div class="compose-field"><textarea id="txt" aria-label="메시지 입력" placeholder="메시지를 입력하세요"></textarea>
+      <button class="mention-toggle" type="button" aria-controls="mentions" aria-expanded="false" aria-label="에이전트 호출 목록" onclick="toggleMentions(this)">@</button>
+    </div>
+    <button class="send" aria-label="전송" title="전송" onclick="sendMsg()"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12L20 4L16 20L12 12L4 12Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 12L20 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
   </div>
 </div>
+<dialog id="roomTools" class="tool-dialog" aria-labelledby="toolTitle">
+ <div class="tool-title"><h2 id="toolTitle"></h2><button type="button" class="tool-close" aria-label="닫기" onclick="closeTools()">×</button></div>
+ <section class="tool-panel" id="panel-room" hidden>
+   <p>새 대화방은 소유자 전용이며 읽기 전용으로 시작합니다.</p>
+   <label>방 이름<input id="newRoomName" maxlength="80" required autocomplete="off"></label>
+   <label>방 목적<input id="newRoomPurpose" maxlength="250" autocomplete="off"></label>
+   <button class="tool-primary" id="createRoomBtn" onclick="createRoom()">방 만들기</button>
+ </section>
+ <section class="tool-panel" id="panel-name" hidden>
+  <p>현재 대화방의 이름만 변경합니다. 기존 대화, 구성원, 문서, 방 ID 및 접근 권한은 유지됩니다.</p>
+  <label>방 이름<input id="renameRoomName" maxlength="80" autocomplete="off"></label>
+  <button id="renameRoomBtn" class="tool-primary" onclick="renameRoom()">이름 저장</button>
+  <button class="tool-item" onclick="openTools('workspace')">협업 공간 이름 변경 ↗</button>
+ </section>
+ <section class="tool-panel" id="panel-workspace" hidden>
+  <p>왼쪽 상단에 표시하는 협업 공간의 이름입니다. 데이터와 권한에는 영향이 없습니다.</p>
+  <label>공간 이름<input id="workspaceName" maxlength="80" autocomplete="off"></label>
+  <button id="workspaceNameBtn" class="tool-primary" onclick="saveWorkspace()">이름 저장</button>
+ </section>
+ <section class="tool-panel" id="panel-team" hidden>
+  <p>조직 역할 기록입니다. 실제 접근 권한 또는 초대는 별도이며 변경되지 않습니다. 구성원을 누르면 멘션만 입력됩니다.</p>
+  <div id="memberList" class="tool-list" aria-label="구성원 목록"></div>
+  <button class="tool-item" onclick="openTools('invite')">초대 코드 관리 ↗</button>
+  <label>에이전트 ID<input id="memberId" placeholder="codex" maxlength="32" autocomplete="off"></label>
+  <label>표시 이름<input id="memberName" maxlength="80" autocomplete="off"></label>
+  <label>역할<input id="memberRole" maxlength="160" autocomplete="off"></label>
+  <button class="tool-primary" id="saveMemberBtn" onclick="saveMember()">역할 저장</button>
+ </section>
+ <section class="tool-panel" id="panel-invite" hidden>
+  <p>초대한 사람은 이 방만 볼 수 있습니다. 초대 전 대화는 보이지 않으며, 실행이나 승인 권한은 없습니다. 코드를 받은 사람이 접속합니다. 계정·이메일 인증은 아직 적용되지 않았으므로 의도한 대상에게만 안전하게 공유하세요. 자동 발송하지 않습니다.</p>
+  <div id="inviteList" class="tool-list" aria-label="초대 목록"></div>
+  <label>초대 대상 이름<input id="inviteName" maxlength="80" autocomplete="off"></label>
+  <label>허용 범위<select id="inviteScope"><option value="read">읽기만</option><option value="post">읽기 + 메시지 작성</option></select></label>
+  <label>유효 시간<select id="inviteTTL"><option value="15">15분</option><option value="60" selected>1시간</option><option value="1440">24시간</option></select></label>
+  <button id="createInviteBtn" class="tool-primary" onclick="createInvite()">일회용 초대 코드 만들기</button>
+  <div id="inviteCodeBox" hidden>
+    <p>코드는 이 화면에서만 표시됩니다. 손님에게 서버의 /guest 참여 화면 주소와 코드를 별도로 안전하게 전달하세요.</p>
+    <label>일회용 초대 코드<input readonly id="inviteCode" autocomplete="off" spellcheck="false"></label>
+    <button class="tool-item" onclick="copyInvite()">코드 복사</button>
+  </div>
+ </section>
+ <section class="tool-panel" id="panel-docs" hidden>
+  <p>현재 방의 Markdown 문서입니다. 문서 작성 및 수정은 소유자만 가능합니다.</p>
+  <div id="documentList" class="tool-list" aria-label="문서 목록"></div>
+  <button class="tool-item" onclick="newDocument()">+ 새 문서</button>
+  <label>제목<input id="docTitle" maxlength="120" autocomplete="off"></label>
+  <label>Markdown 원문<textarea id="docMarkdown" maxlength="64000" placeholder="# 제목"></textarea></label>
+  <span id="docRevision" class="tool-status"></span>
+  <button class="tool-primary" id="saveDocBtn" onclick="saveDocument()">문서 저장</button>
+ </section>
+ <div id="toolStatus" class="tool-status" role="status" aria-live="polite"></div>
+</dialog>
 <script>
 const COLORS = { user:'#dbeafe', aily:'#10b981', codex:'#f59e0b', claude:'#a855f7', agy:'#06b6d4', ssh:'#ec4899', cu:'#f43f5e', system:'#94a3b8' };
 const LABELS = { user:'나', aily:'AILY (로컬)', codex:'Codex', claude:'Claude', agy:'Antigravity', ssh:'SSH 원격', cu:'Computer Use', system:'시스템' };
 const qsToken = new URLSearchParams(location.search).get('token');
-if (qsToken) localStorage.setItem('fc_token', qsToken);
+if (qsToken) { localStorage.setItem('fc_token', qsToken); const u=new URL(location.href); u.searchParams.delete('token'); history.replaceState(null,'',u.pathname+u.search+u.hash); }
 const TOKEN = qsToken || localStorage.getItem('fc_token') || '';
 let ROOM = localStorage.getItem('fc_room') || 'main';
 let lastSig = '';
@@ -106,13 +351,37 @@ async function loadRooms() {
     if (![...sel.options].some(o => o.value === ROOM)) ROOM = (rooms[0] && rooms[0].id) || 'main';
     sel.value = ROOM;
     localStorage.setItem('fc_room', ROOM);
+    renderRoomNav();
   } catch (e) {}
 }
+function renderRoomNav() {
+  const sel = document.getElementById('roomSel');
+  const nav = document.getElementById('roomNav');
+  nav.replaceChildren();
+  for (const option of sel.options) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = option.textContent;
+    btn.dataset.initial = Array.from(option.textContent.trim())[0] || "A";
+    if (option.value === ROOM) btn.setAttribute('aria-current', 'true');
+    btn.addEventListener('click', () => {sel.value = option.value; changeRoom();});
+    nav.append(btn);
+  }
+  document.getElementById('roomTitle').textContent = sel.selectedOptions[0]?.textContent || '멀티 AI 톡방';
+  document.getElementById('roomAvatar').textContent = Array.from(document.getElementById('roomTitle').textContent.trim())[0] || 'A';
+}
 function changeRoom() {
+  if(document.getElementById('roomTools').open) closeTools();
   ROOM = document.getElementById('roomSel').value || 'main';
   localStorage.setItem('fc_room', ROOM);
-  lastSig = '';
+  lastSig = ''; feed.replaceChildren(); stickBottom=true;
+  renderRoomNav();
   poll();
+}
+function toggleMentions(btn) {
+  const list = document.getElementById('mentions');
+  list.hidden = !list.hidden;
+  btn.setAttribute('aria-expanded', String(!list.hidden));
 }
 function addTag(t) {
   const el = document.getElementById('txt');
@@ -124,27 +393,36 @@ function fmtTime(ts) {
   return d.toTimeString().slice(0, 5);
 }
 function esc(s) {
-  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 async function poll() {
   try {
+    const requestedRoom=ROOM;
     const r = await fetch('/api/messages?' + roomQs(), { headers: hdrs() });
-    if (!r.ok) { document.getElementById('status').textContent = '인증 오류 (' + r.status + ')'; return; }
+    if (!r.ok) { document.getElementById('status').dataset.state = 'error'; document.getElementById('status').textContent = '인증 오류 (' + r.status + ')'; return; }
     const data = await r.json();
+    if(requestedRoom!==ROOM || data.room_id!==ROOM) return;
     const msgs = data.messages || [];
     const sig = msgs.map(m => m.id + ':' + m.status + ':' + (m.content || '').length).join('|');
+    document.getElementById('status').dataset.state = 'ok';
     document.getElementById('status').textContent = '실시간 동기화 중 · 메시지 ' + msgs.length + '건';
     if (sig === lastSig) return;
     lastSig = sig;
     feed.innerHTML = msgs.map(m => {
+      if(m.sender==='system' && m.meta?.event==='room_document_created' && /^[a-f0-9]{32}$/.test(m.meta.document_id||'')){
+        return `<article class="msg system"><button type="button" class="doc-card" data-doc-id="${m.meta.document_id}">문서 · ${esc(m.meta.title)}<small>문서 보기 · ${fmtTime(m.created)}</small></button></article>`;
+      }
       const cls = m.sender === 'user' ? 'msg user' : (m.sender === 'system' ? 'msg system' : 'msg');
       const c = COLORS[m.sender] || '#94a3b8';
-      const lbl = LABELS[m.sender] || m.sender;
+      const lbl = m.role==='guest' ? (m.meta?.display_name||'초대 손님')+' · 게스트' : (LABELS[m.sender] || m.sender);
       const st = (m.status === 'running' || m.status === 'streaming') ? ' · 진행 중...' : '';
-      return `<div class="${cls}" style="border-color:${c}"><div class="meta"><span style="color:${c}">${esc(lbl)}</span><span class="time">${fmtTime(m.created)}${st}</span></div><div>${esc(m.content)}</div></div>`;
+      const initial = Array.from(lbl || "?")[0];
+      return `<article class="${cls}" style="--sender:${c}"><span class="avatar" aria-hidden="true">${esc(initial)}</span><div class="meta"><span class="sender">${esc(lbl)}</span><span class="time">${fmtTime(m.created)}${st}</span></div><div class="bubble">${esc(m.content)}</div></article>`;
     }).join('');
+    for(const button of feed.querySelectorAll('[data-doc-id]')) button.addEventListener('click',()=>openTools('docs',button.dataset.docId));
     if (stickBottom) feed.scrollTop = feed.scrollHeight;
   } catch (e) {
+    document.getElementById('status').dataset.state = 'error';
     document.getElementById('status').textContent = 'PC 연결 대기 중...';
   }
 }
@@ -165,14 +443,123 @@ async function triggerReport() {
   await fetch('/api/checkin', { method: 'POST', headers: hdrs(), body: JSON.stringify({ room_id: ROOM }) });
   setTimeout(poll, 300);
 }
-loadRooms();
-poll();
+
+const dlg=document.getElementById('roomTools'), tstatus=document.getElementById('toolStatus');
+let toolRoom='', toolMode='', doc=null, requestId='';
+function status(text,error=false){tstatus.textContent=text;tstatus.dataset.error=String(error);}
+function clearInviteCode(){document.getElementById('inviteCode').value='';document.getElementById('inviteCodeBox').hidden=true;}
+function closeTools(){clearInviteCode();dlg.close();toolRoom='';toolMode='';}
+dlg.addEventListener('close',()=>{clearInviteCode();toolRoom='';toolMode='';});
+async function api(path,body){
+ const r=await fetch(path,{headers:hdrs(),...(body!==undefined?{method:'POST',body:JSON.stringify(body)}:{})});
+ const data=await r.json();if(!r.ok||!data.ok)throw new Error((r.status===403?'소유자 인증 필요':r.status===409?'다른 변경과 충돌했습니다. 문서를 다시 열어 주세요.':data.error||'요청 실패')+' ('+r.status+')');return data;
+}
+function active(room,mode){return dlg.open && toolRoom===room && toolMode===mode;}
+function btnItem(parent,label,fn){let b=document.createElement('button');b.type='button';b.className='tool-item';b.textContent=label;b.addEventListener('click',fn);parent.append(b);}
+async function openTools(mode,id){
+ clearInviteCode();toolRoom=ROOM;toolMode=mode;
+ document.getElementById('toolTitle').textContent={room:'새 대화방',team:'방 구성원',docs:'방 문서',name:'대화방 이름 변경',workspace:'협업 공간 이름',invite:'방 초대 관리'}[mode];
+ for(const s of ['room','team','docs','name','workspace','invite'])document.getElementById('panel-'+s).hidden=s!==mode;
+ status('');if(!dlg.open)dlg.showModal();
+ if(mode==='room'){document.getElementById('newRoomName').value='';document.getElementById('newRoomPurpose').value='';}
+ if(mode==='name'){document.getElementById('renameRoomName').value=document.getElementById('roomSel').selectedOptions[0]?.textContent||'';}
+ if(mode==='workspace'){const inp=document.getElementById('workspaceName'),btn=document.getElementById('workspaceNameBtn');inp.disabled=true;btn.disabled=true;try{await loadWorkspace();inp.value=workspaceName;inp.disabled=false;btn.disabled=false;}catch(e){status(e.message,true);}}
+ if(mode==='team'){document.getElementById('memberList').replaceChildren();try{await loadMembers(toolRoom);}catch(e){status(e.message,true);}}
+ if(mode==='invite'){document.getElementById('inviteName').value='';document.getElementById('inviteScope').value='read';document.getElementById('inviteTTL').value='60';try{await loadInvites(toolRoom);}catch(e){status(e.message,true);}}
+ if(mode==='docs'){document.getElementById('documentList').replaceChildren();newDocument();try{await loadDocs(toolRoom);if(id&&active(ROOM,'docs'))await selectDocument(id);}catch(e){status(e.message,true);}}
+}
+async function guarded(buttonId,fn){let b=document.getElementById(buttonId);if(b.disabled)return;b.disabled=true;status('저장 중...');try{await fn();}catch(e){status(e.message,true);}finally{b.disabled=false;}}
+async function createRoom(){await guarded('createRoomBtn',async()=>{
+ const name=document.getElementById('newRoomName').value.trim();if(!name)throw new Error('방 이름을 입력하세요.');
+ const result=await api('/api/rooms',{name,purpose:document.getElementById('newRoomPurpose').value});
+ closeTools();ROOM=result.room.id;localStorage.setItem('fc_room',ROOM);lastSig='';feed.replaceChildren();stickBottom=true;await loadRooms();await poll();
+ });}
+let workspaceName='AILY';
+function renderWorkspace(){
+ const b=document.getElementById('workspaceTitle');b.replaceChildren(document.createTextNode(workspaceName+' '));
+ const icon=document.createElement('span');icon.textContent='✎';icon.setAttribute('aria-hidden','true');b.append(icon);
+ b.setAttribute('aria-label',workspaceName+' 이름 변경');
+ document.getElementById('workspaceSubtitle').textContent=workspaceName+' 협업 대화';
+ document.title=workspaceName+' · 협업 대화';
+}
+async function loadWorkspace(){const d=await api('/api/workspace-name');workspaceName=d.workspace.display_name;renderWorkspace();}
+async function renameRoom(){await guarded('renameRoomBtn',async()=>{
+ const room=toolRoom,name=document.getElementById('renameRoomName').value.trim();if(!name)throw new Error('방 이름을 입력하세요.');
+ await api('/api/room-name',{room_id:room,name});await loadRooms();
+ if(active(room,'name')){status('방 이름을 저장했습니다.');closeTools();}
+ });}
+async function saveWorkspace(){await guarded('workspaceNameBtn',async()=>{
+ const name=document.getElementById('workspaceName').value.trim();if(!name)throw new Error('공간 이름을 입력하세요.');
+ const d=await api('/api/workspace-name',{display_name:name});workspaceName=d.workspace.display_name;renderWorkspace();closeTools();
+ });}
+async function loadInvites(room){
+ const d=await api('/api/room-invitations?room_id='+encodeURIComponent(room));if(!active(room,'invite'))return;
+ const list=document.getElementById('inviteList');list.replaceChildren();
+ for(const m of d.invitations){
+ const p=document.createElement('p');p.textContent=m.display_name+' · '+(m.permissions.includes('post')?'읽기 + 메시지 작성':'읽기만')+' · '+({pending:'대기',active:'사용 중',accepted:'수락됨',revoked:'회수됨',expired:'만료됨'}[m.state]||m.state)+' · '+new Date(m.expires*1000).toLocaleString();list.append(p);
+ if(!['revoked','expired'].includes(m.state))btnItem(list,m.display_name+' 초대 회수',()=>revokeInvite(room,m.id));
+ }if(!d.invitations.length)list.textContent='발급한 초대 코드가 없습니다.';
+}
+async function createInvite(){await guarded('createInviteBtn',async()=>{
+ const room=toolRoom,display_name=document.getElementById('inviteName').value.trim();
+ if(!display_name)throw new Error('대상 이름을 입력하세요.');
+ const permissions=document.getElementById('inviteScope').value==='post'?['read','post']:['read'];
+ const ttl_minutes=Number(document.getElementById('inviteTTL').value);
+ const d=await api('/api/room-invitations',{room_id:room,display_name,permissions,ttl_minutes});
+ if(!active(room,'invite'))return;document.getElementById('inviteCode').value=d.invitation.invite_code;document.getElementById('inviteCodeBox').hidden=false;await loadInvites(room);status('일회용 코드가 생성되었습니다. 자동 발송되지 않았습니다.');
+ });}
+async function revokeInvite(room,id){
+ if(!confirm('이 초대 코드를 회수하시겠습니까?'))return;
+ try{await api('/api/room-invitation-revoke',{room_id:room,id});clearInviteCode();await loadInvites(room);status('초대 회수 완료');}catch(e){status(e.message,true);}
+}
+async function copyInvite(){let el=document.getElementById('inviteCode');if(!el.value)return;try{await navigator.clipboard.writeText(el.value);status('초대 코드를 복사했습니다.');}catch{el.focus();el.select();status('코드를 직접 복사해 주세요.');}}
+async function loadMembers(room){let d=await api('/api/room-members?room_id='+encodeURIComponent(room));if(!active(room,'team'))return;
+ let list=document.getElementById('memberList');list.replaceChildren();
+ for(const m of d.members){btnItem(list,m.display_name+' · '+m.role+'  @'+m.agent_id,()=>{closeTools();addTag('@'+m.agent_id);});}
+ if(!d.members.length)list.textContent='기록된 구성원이 없습니다.';
+}
+async function saveMember(){await guarded('saveMemberBtn',async()=>{
+ const room=toolRoom;const result=await api('/api/room-members',{room_id:room,agent_id:document.getElementById('memberId').value,display_name:document.getElementById('memberName').value,role:document.getElementById('memberRole').value});
+ if(active(room,'team')){await loadMembers(room);status('역할 저장 완료. 접근 권한은 변경되지 않았습니다.');}
+ });}
+function newDocument(){doc=null;requestId='req-'+Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
+ document.getElementById('docTitle').value='';document.getElementById('docMarkdown').value='';document.getElementById('docRevision').textContent='새 문서';}
+async function loadDocs(room){let d=await api('/api/room-documents?room_id='+encodeURIComponent(room));if(!active(room,'docs'))return;
+ let list=document.getElementById('documentList');list.replaceChildren();
+ for(const m of d.documents)btnItem(list,m.title+' · v'+m.revision,()=>selectDocument(m.id).catch(e=>status(e.message,true)));
+ if(!d.documents.length)list.textContent='저장된 문서가 없습니다.';}
+function displayDocument(d){doc=d;document.getElementById('docTitle').value=d.title;document.getElementById('docMarkdown').value=d.markdown;document.getElementById('docRevision').textContent='버전 '+d.revision;}
+async function selectDocument(id){let room=toolRoom;let d=await api('/api/room-document?room_id='+encodeURIComponent(room)+'&id='+encodeURIComponent(id));if(active(room,'docs'))displayDocument(d.document);}
+async function saveDocument(){await guarded('saveDocBtn',async()=>{
+ const room=toolRoom, title=document.getElementById('docTitle').value.trim(), markdown=document.getElementById('docMarkdown').value;if(!title)throw new Error('문서 제목을 입력하세요.');
+ let d=doc?await api('/api/room-document',{room_id:room,id:doc.id,revision:doc.revision,title,markdown}):await api('/api/room-documents',{room_id:room,title,markdown,request_id:requestId});
+ if(active(room,'docs')){displayDocument(d.document);await loadDocs(room);status('문서 저장 완료');}lastSig='';await poll();
+ });}
+
+loadRooms().then(poll);loadWorkspace().catch(()=>{});
 setInterval(poll, 1500);
-setInterval(loadRooms, 5000);
 </script>
 </body>
 </html>
 """
+
+
+GUEST_HTML = r"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>AILY 초대 참여</title><style>
+*{box-sizing:border-box}body{font:15px SUIT,-apple-system,BlinkMacSystemFont,"Malgun Gothic",sans-serif;background:#edf3f8;color:#172b43;margin:0;min-height:100dvh;display:grid;place-items:center}main{width:min(500px,100%);background:white;padding:24px;min-height:100dvh;display:flex;flex-direction:column;gap:16px}h1{font-size:24px;margin:0}p{line-height:1.6;margin:0;color:#42556e}label{display:grid;gap:8px;font-weight:700}input,textarea{font:inherit;color:inherit;border:1px solid #bdcad9;border-radius:10px;padding:12px;width:100%}button{font:inherit;font-weight:700;min-height:44px;border:0;border-radius:10px;background:#235eb3;color:white;cursor:pointer}button:disabled{opacity:.5}#feed{display:grid;gap:12px;flex:1;max-height:60dvh;overflow:auto}article{background:#f3f6fa;padding:14px;border-radius:12px;white-space:pre-wrap;overflow-wrap:anywhere}article small{display:block;color:#566d87;margin-bottom:5px}#status{color:#864149;font-size:13px;min-height:20px}#leave{background:#e9eef4;color:#274466}section{display:grid;gap:14px}section[hidden],form[hidden]{display:none}
+</style></head><body><main>
+<section id="login"><h1>방 초대 참여</h1><p>소유자에게 직접 받은 일회용 코드를 입력하세요. 코드를 가진 사람이 참여할 수 있으며 계정·이메일 본인 인증은 아직 적용되지 않았습니다.</p><label>초대 코드<input id="code" type="password" autocomplete="off" spellcheck="false"></label><button id="join">참여하기</button></section>
+<section id="chat" hidden><h1 id="room"></h1><p id="access"></p><div id="feed" role="log" aria-live="polite"></div><form id="post" hidden><label>메시지<textarea id="content" maxlength="8000" required></textarea></label><button type="submit">메시지 보내기</button></form><button id="leave">나가기</button></section>
+<div id="status" role="status" aria-live="polite"></div></main>
+<script>
+let token='',timer=null,canPost=false; const $=id=>document.getElementById(id);
+const say=t=>$('status').textContent=t;
+async function api(path,body){const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)}),credentials:'omit',cache:'no-store'});const d=await r.json();if(!r.ok||!d.ok)throw Object.assign(new Error('접속할 수 없습니다. 코드와 유효 시간을 확인하세요.'),{status:r.status});return d;}
+function leave(message='참여를 종료했습니다. 다시 참여하려면 소유자에게 새 코드를 요청하세요.'){token='';canPost=false;clearInterval(timer);timer=null;$('login').hidden=false;$('chat').hidden=true;$('feed').replaceChildren();$('content').value='';say(message);}
+async function poll(){try{const d=await api('/api/guest/messages');if(!token)return;const feed=$('feed');feed.replaceChildren();for(const m of d.messages){const item=document.createElement('article'),meta=document.createElement('small');meta.textContent=(m.sender.startsWith('guest-')?'게스트':m.sender)+' · '+new Date(m.created*1000).toLocaleTimeString();item.append(meta,document.createTextNode(m.content));feed.append(item);}}catch(e){if([401,403,404].includes(e.status))leave('초대가 만료되었거나 회수되었습니다.');else say('연결을 다시 확인 중입니다.');}}
+$('join').onclick=async()=>{const code=$('code').value.trim();if(!code)return say('초대 코드를 입력하세요.');$('join').disabled=true;try{const d=await api('/api/guest/accept',{invite_code:code});token=d.guest.access_token;canPost=d.guest.permissions.includes('post');$('code').value='';const r=await api('/api/guest/room');$('room').textContent=r.room.name;$('access').textContent=(canPost?'읽기·메시지 작성':'읽기 전용')+' · 참여 이전 대화는 표시되지 않습니다.';$('login').hidden=true;$('chat').hidden=false;$('post').hidden=!canPost;say('');await poll();timer=setInterval(poll,2000);}catch(e){token='';$('code').value='';say(e.message);}finally{$('join').disabled=false;}};
+$('post').onsubmit=async e=>{e.preventDefault();if(!canPost||!token)return;const content=$('content').value.trim();if(!content)return;const button=e.submitter;button.disabled=true;try{await api('/api/guest/messages',{content});$('content').value='';await poll();}catch(e){say(e.message);}finally{button.disabled=false;}};
+$('leave').onclick=()=>leave();
+</script></body></html>"""
 
 
 class MobileWebServer:
@@ -180,6 +567,7 @@ class MobileWebServer:
 
     def __init__(self, chat_engine, room_id='main', host=None, port=DEFAULT_PORT, token=None):
         self.engine = chat_engine
+        self.room_tools = RoomTools(chat_engine)
         self.room_id = room_id
         self.host = host or '127.0.0.1'
         self.port = int(port)
@@ -223,10 +611,17 @@ class MobileWebServer:
                 self.send_header('Content-Length', str(len(data)))
                 self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    # Client closed its connection after the completed operation.
+                    pass
 
             def _read_json(self):
-                n = int(self.headers.get('Content-Length', '0') or '0')
+                try:
+                    n = int(self.headers.get('Content-Length', '0') or '0')
+                except ValueError:
+                    return {}
                 if n <= 0 or n > 262144:
                     return {}
                 try:
@@ -247,10 +642,110 @@ class MobileWebServer:
                     return None
                 return room_id
 
+            def _owner_tools(self):
+                # Existing local owner token MUST be in a header, not URL/cookie alone.
+                # Browser Origin, where supplied, must equal the current Host origin.
+                supplied = self.headers.get('X-Float-Token', '')
+                origin = self.headers.get('Origin', '')
+                host = self.headers.get('Host', '')
+                allowed = {f'http://{host}', f'https://{host}'}
+                return bool(supplied) and hmac.compare_digest(supplied.encode('utf-8'), (srv.token or '').encode('utf-8')) and (not origin or origin in allowed)
+
+            def _room_tools_dispatch(self, path, method, body=None):
+                if not self._owner_tools():
+                    return self._reply_json(403, {'error':'owner_header_required'})
+                body = body or {}
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                room = body.get('room_id') or (qs.get('room_id') or [''])[0]
+                try:
+                    if path == '/api/rooms' and method == 'POST':
+                        out = {'room':srv.room_tools.create_room(body)}
+                        status = 201
+                    elif path == '/api/room-name' and method == 'POST':
+                        out = {'room':srv.room_tools.rename_room(room,body)}
+                        status = 200
+                    elif path == '/api/workspace-name':
+                        workspace = srv.room_tools.get_workspace_name() if method == 'GET' else srv.room_tools.rename_workspace(body)
+                        out = {'workspace':workspace}
+                        status = 200
+                    elif path == '/api/room-invitations':
+                        if method == 'GET':
+                            out = {'invitations':srv.room_tools.list_invitations(room)}; status = 200
+                        else:
+                            out = {'invitation':srv.room_tools.create_invitation(room,body)}; status = 201
+                    elif path == '/api/room-invitation-revoke' and method == 'POST':
+                        out = {'invitation':srv.room_tools.revoke_invitation(room,body)}; status = 200
+                    elif path == '/api/room-members':
+                        if method == 'GET':
+                            out = {'members':srv.room_tools.list_members(room)}
+                            status = 200
+                        else:
+                            out = {'member':srv.room_tools.assign_member(room,body)}
+                            status = 200
+                    elif path == '/api/room-documents':
+                        if method == 'GET':
+                            out = {'documents':srv.room_tools.list_documents(room)}
+                            status = 200
+                        else:
+                            document, created = srv.room_tools.create_document(room,body)
+                            out = {'document':document,'created':created}
+                            status = 201 if created else 200
+                    elif path == '/api/room-document':
+                        if method == 'GET':
+                            out = {'document':srv.room_tools.get_document(room,(qs.get('id') or [''])[0])}
+                        else:
+                            out = {'document':srv.room_tools.update_document(room,body)}
+                        status = 200
+                    else:
+                        return self._reply_json(404,{'error':'not_found'})
+                except RoomToolError as exc:
+                    return self._reply_json(exc.code,{'error':exc.message})
+                except (sqlite3.Error, OSError):
+                    return self._reply_json(500,{'error':'room_tools_storage_error'})
+                return self._reply_json(status,{'ok':True,**out})
+
+            def _guest_dispatch(self,path,method):
+                # Isolated guest routes. No owner cookie or external-agent token accepted.
+                origin=self.headers.get('Origin',''); host=self.headers.get('Host','')
+                if origin and origin not in (f'http://{host}',f'https://{host}'):
+                    return self._reply_json(403,{'error':'origin_forbidden'})
+                body=self._read_json() if method=='POST' else {}
+                if not isinstance(body,dict): return self._reply_json(400,{'error':'invalid_json'})
+                auth=self.headers.get('Authorization','')
+                token=auth[7:].strip() if auth.startswith('Bearer ') else ''
+                try:
+                    if path=='/api/guest/accept' and method=='POST':
+                        out={'guest':srv.room_tools.accept_invitation(body)}; status=200
+                    elif path=='/api/guest/room' and method=='GET':
+                        out={'room':srv.room_tools.guest_room(token)}; status=200
+                    elif path=='/api/guest/messages' and method=='GET':
+                        out={'messages':srv.room_tools.guest_messages(token)}; status=200
+                    elif path=='/api/guest/messages' and method=='POST':
+                        out={'message':srv.room_tools.guest_post(token,body)}; status=201
+                    else: return self._reply_json(404,{'error':'not_found'})
+                except RoomToolError as exc: return self._reply_json(exc.code,{'error':exc.message})
+                except (sqlite3.Error,OSError): return self._reply_json(500,{'error':'guest_storage_error'})
+                return self._reply_json(status,{'ok':True,**out})
+
             def do_GET(self):
+                path = urllib.parse.urlparse(self.path).path
+                if path == '/guest':
+                    body=GUEST_HTML.encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type','text/html; charset=utf-8')
+                    self.send_header('Content-Length',str(len(body)))
+                    self.send_header('Cache-Control','no-store')
+                    self.send_header('Referrer-Policy','no-referrer')
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if path.startswith('/api/guest/'):
+                    return self._guest_dispatch(path,'GET')
                 if not self._is_authed():
                     return self._reply_json(401, {'error': 'unauthorized'})
                 path = urllib.parse.urlparse(self.path).path
+                if path in ('/api/room-invitations','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
+                    return self._room_tools_dispatch(path,'GET')
                 if path == '/':
                     body = MOBILE_HTML.encode('utf-8')
                     self.send_response(200)
@@ -279,10 +774,17 @@ class MobileWebServer:
                 return self._reply_json(404, {'error': 'not found'})
 
             def do_POST(self):
+                path = urllib.parse.urlparse(self.path).path
+                if path.startswith('/api/guest/'):
+                    return self._guest_dispatch(path,'POST')
                 if not self._is_authed():
                     return self._reply_json(401, {'error': 'unauthorized'})
                 path = urllib.parse.urlparse(self.path).path
                 body = self._read_json()
+                if path in ('/api/room-invitations','/api/room-invitation-revoke','/api/rooms','/api/room-name','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
+                    if not isinstance(body,dict):
+                        return self._reply_json(400,{'error':'invalid_json'})
+                    return self._room_tools_dispatch(path,'POST',body)
                 room_id = self._room_id(body)
                 if path in ('/api/send', '/api/stop', '/api/checkin', '/api/post') and not room_id:
                     return self._reply_json(404, {'error': 'room_not_found'})

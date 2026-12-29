@@ -214,3 +214,7 @@ python float_chat\ext_api.py --issue guest_writer "Guest Writer" --scope mailbox
 외부 AI 연동을 직접 켜면 연동 대상에 선택한 자료가 전달될 수 있습니다. [보안 정책](SECURITY.md)
 
 Mac 게이트웨이, SSH 터널, 환경변수, 고급 설치는 별도 설명서에 있습니다. [고급 설명서](docs/ADVANCED.md)
+
+## Room workspace beta
+
+[Room management, Markdown documents, and guest invitation beta guide](docs/ROOM_WORKSPACE_BETA.md). 기존 Windows 데스크톱 및 로컬 기억 동작은 그대로입니다.

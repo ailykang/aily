@@ -1563,7 +1563,7 @@ class FloatChatEngine:
                 msgs = self.list_messages(room_id, limit=20)
                 recent = [
                     m for m in msgs
-                    if m['status'] == 'done' and m['sender'] not in (target_provider, 'system')
+                    if m['status'] == 'done' and m['role'] != 'guest' and m['sender'] not in (target_provider, 'system')
                 ][-4:]
                 if recent:
                     parts.append('[톡방 내 다른 참여자 최근 발언]')
