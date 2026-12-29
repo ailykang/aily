@@ -13,6 +13,7 @@ import aily_tools_v07 as tools
 import aily_exec_v07 as execmod
 import aily_orch_v08 as orch
 import aily_agent_v09 as agent
+from group_chat_policy import group_chat_policy
 
 BASE=Path(__file__).resolve().parent
 DB=BASE/'aily_workspace.sqlite3'
@@ -942,6 +943,8 @@ def _api_stream(handler,b):
         out_tokens=min(int(b.get('max_tokens',768)),max(256,ctx//2))
         cleanq=redact(prompt)
         sys_prompt=agent.build_system_prompt(_self_snapshot())
+        if float_room:
+            sys_prompt+='\n'+group_chat_policy(BASE/'float_chat'/'float_chat.sqlite3',str(b.get('room_id')),'aily')
         sys_prompt+=(
             '\n일정과 남은 일은 최신 사용자 발언과 시각이 확인된 결과부터 판단하세요. '
             '계획·진행·완료를 구분하고, 약속이나 시간대를 추정해 만들지 마세요. '

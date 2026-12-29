@@ -9,3 +9,5 @@ Room creation defaults to a new empty local workspace and read-only execution mo
 ## Tests
 
 From `float_chat`, run `python -B -m unittest test_rooms test_room_tools -v`. For the optional browser smoke test, install Playwright and Chromium (`python -m playwright install chromium`) and run `python -B test_room_ui_e2e.py` from the repository root. Screenshots and JSON are written to a temporary directory or `AILY_TEST_ARTIFACTS`, not the repository by default. Tests use synthetic temporary SQLite data and loopback only.
+
+Built-in conversation policy is automatically inserted for local AILY room generation and the existing CLI context paths, including resumed sessions. Owner-maintained role metadata maps to a fixed emphasis vocabulary, not arbitrary instructions; no new trigger or execution permission is introduced. Actual model behavior is not guaranteed by prompt guidance alone.

@@ -69,7 +69,11 @@ flowchart LR
 
 ---
 
-## 5-Minute Install
+## Start on one Windows PC
+
+No Cloudflare, Tailscale, Mac, or public server is required. Install the local model once and use AILY on the same PC. Optional remote access is an advanced feature, not a setup step.
+
+## Quick install
 
 1. Click **Code → Download ZIP** on GitHub, extract it, and double-click **`install.cmd`**.
 2. Wait while `[1/5]`–`[3/5]` verify Python, prepare `float_chat`, and download the official `llama.cpp` server matching your hardware.
@@ -102,6 +106,7 @@ To uninstall shortcuts and model tasks while preserving your chats, config, and 
 
 - **Web-to-Talkroom Handoff**: Explicit `@codex` / `@claude` / `@agy` mentions or delegation requests move cleanly into the multi-AI talk room.
 - **Multiple work rooms**: Create and switch rooms from the desktop or mobile console. Startup selects `main`. Messages, sessions, queues, and Stop stay in the originating room.
+- **Built-in group chat style**: Natural brief chat, evidence-based work summaries, and restrained collaboration are enabled by default. Room roles provide emphasis, never permissions or identity.
 - **Editable Role Routing (`float_chat/agent_roles.md`)**: Map each CLI's strengths in plain text; uninstalled CLIs are skipped automatically.
 - **Reusable Unverified Skills**: Completed delegations are saved via `POST /api/v1/aily/handoff_skill` as **unverified Skills** and automatically consulted on future similar questions before re-invoking paid CLIs.
 - **Usage Dashboard (`📊`) & Session Resume (`🔗`)**: Track today / 7-day runs, latency, tokens, cost, and quota hits per CLI, and open or resume native CLI sessions directly from message bubbles.
@@ -215,3 +220,10 @@ See [LICENSE](LICENSE).
 ## Room workspace beta
 
 The optional mobile web console now includes room creation, naming, team roles, Markdown documents, and scoped guest invitations. See [beta guide and security notes](docs/ROOM_WORKSPACE_BETA.md). Existing Windows desktop and local memory behavior is unchanged.
+
+<p align="center">
+  <img src="docs/images/room-team-beta.png" alt="Owner room role management (synthetic test data)" width="630" />
+  <img src="docs/images/room-mobile-beta.png" alt="Mobile room document card and mention draft (synthetic test data)" width="220" />
+</p>
+
+Actual browser screenshots with synthetic sample data. No private rooms or credentials.

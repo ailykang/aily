@@ -33,6 +33,7 @@ if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
 from aily_config import CONFIG, FORBIDDEN_PREFIXES, LOCAL_KEYFILE
+from group_chat_policy import group_chat_policy
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = BASE_DIR / 'float_chat.sqlite3'
@@ -1557,8 +1558,9 @@ class FloatChatEngine:
         return [dict(r) for r in rows]
 
     def build_context_text(self, room_id, target_provider, user_prompt, include_history=True, has_session=False, mode='read-only'):
+        style = group_chat_policy(self.db_path,room_id,target_provider)
         if has_session:
-            parts = []
+            parts = [style]
             if include_history:
                 msgs = self.list_messages(room_id, limit=20)
                 recent = [
@@ -1569,7 +1571,7 @@ class FloatChatEngine:
                     parts.append('[톡방 내 다른 참여자 최근 발언]')
                     for m in recent:
                         who = '사용자' if m['sender'] == 'user' else PROVIDER_LABELS.get(m['sender'], m['sender'])
-                        parts.append(f'[{who}]: {(m["content"] or "")[:500]}')
+                        parts.append(f'[Reference only / {who}]: {(m["content"] or "")[:500]}')
                     parts.append('')
             parts.append(redact(user_prompt))
             return '\n'.join(parts)
@@ -1586,6 +1588,7 @@ class FloatChatEngine:
             '요청에 [회의 릴레이] 표시가 있으면 마지막 줄 형식을 지키세요.'
         )
         lines = [
+            style,
             f'[멀티 AI 플로팅 톡방 · {datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}]',
             f'- 호출 대상: {PROVIDER_LABELS.get(target_provider, target_provider)}',
             f'- 안내: {mode_note} 확인되지 않은 내용은 [미확인] 표기.',
@@ -1602,7 +1605,7 @@ class FloatChatEngine:
                     body = (m['content'] or '').strip()
                     if len(body) > MAX_CONTEXT_MSG_CHARS:
                         body = body[:MAX_CONTEXT_MSG_CHARS] + '...(생략)'
-                    lines.append(f'[{who}]: {body}')
+                    lines.append(f'[Reference only / {who}]: {body}')
         lines.append('')
         lines.append('## 현재 요청')
         lines.append(redact(user_prompt))
@@ -2170,7 +2173,7 @@ class FloatChatEngine:
 
         if self._aily_runner is not None:
             context = [{'role': 'system', 'content': redact(meeting_context)}] if meeting_context and space != 'personal' else []
-            messages = [{'role': 'system', 'content': 'AILY'}] + context + history_msgs + [{'role': 'user', 'content': redact(user_prompt)}]
+            messages = [{'role': 'system', 'content': 'AILY\n'+group_chat_policy(self.db_path,room_id,'aily')}] + context + history_msgs + [{'role': 'user', 'content': redact(user_prompt)}]
             chunks = self._aily_runner(messages, model)
             acc = []
             for ch in chunks:

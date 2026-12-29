@@ -70,7 +70,11 @@ AILY 본체는 Windows 전용입니다. Mac은 Windows AILY가 빌려 쓰는 보
 
 ---
 
-## 5분 설치
+## Windows PC 한 대로 시작하기
+
+Cloudflare·Tailscale·Mac·외부 서버 없이 설치하고 같은 PC에서 사용합니다. 원격 연결은 필요한 경우에만 선택하는 별도 고급 기능입니다.
+
+## 간단 설치
 
 아래 단계로 설치를 시작할 수 있습니다. 모델을 내려받고 처음 여는 시간은 인터넷 속도와 PC 사양에 따라 달라집니다.
 
@@ -90,6 +94,8 @@ AILY 본체는 Windows 전용입니다. Mac은 Windows AILY가 빌려 쓰는 보
 ---
 
 ## 핵심 기능 (3단계 구성)
+
+**톡방 대화 스킬 기본 내장:** 일상 대화는 자연스럽고 짧게, 업무 보고는 확인 근거와 완료/대기 상태를 구분합니다. 방 역할은 답변의 강조점만 바꾸며 권한이나 에이전트 정체성을 바꾸지 않습니다.
 
 ### 1단계 · 기본: 로컬 대화와 내 문서 검색 (`127.0.0.1:8765`)
 
@@ -218,3 +224,10 @@ Mac 게이트웨이, SSH 터널, 환경변수, 고급 설치는 별도 설명서
 ## Room workspace beta
 
 [Room management, Markdown documents, and guest invitation beta guide](docs/ROOM_WORKSPACE_BETA.md). 기존 Windows 데스크톱 및 로컬 기억 동작은 그대로입니다.
+
+<p align="center">
+  <img src="docs/images/room-team-beta.png" alt="Owner room role management (synthetic test data)" width="630" />
+  <img src="docs/images/room-mobile-beta.png" alt="Mobile room document card and mention draft (synthetic test data)" width="220" />
+</p>
+
+Actual browser screenshots with synthetic sample data. No private rooms or credentials.
