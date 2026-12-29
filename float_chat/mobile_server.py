@@ -276,15 +276,15 @@ MOBILE_HTML = r"""<!DOCTYPE html>
    <p>새 대화방은 소유자 전용이며 읽기 전용으로 시작합니다.</p>
    <label>방 이름<input id="newRoomName" maxlength="80" required autocomplete="off"></label>
    <label>방 목적<input id="newRoomPurpose" maxlength="250" autocomplete="off"></label>
-   <button class="tool-primary" id="createRoomBtn" onclick="createRoom()">방 만들기</button>
+   <p>로컬 구성원 선택 (선택 사항 · 실행 권한은 부여하지 않습니다)</p><div id="createMembers" class="tool-list"></div><button class="tool-primary" id="createRoomBtn" onclick="createRoom()">방 만들기</button>
  </section>
  <section class="tool-panel" id="panel-name" hidden>
   <p>현재 대화방의 이름만 변경합니다. 기존 대화, 구성원, 문서, 방 ID 및 접근 권한은 유지됩니다.</p>
   <label>방 이름<input id="renameRoomName" maxlength="80" autocomplete="off"></label>
   <button id="renameRoomBtn" class="tool-primary" onclick="renameRoom()">이름 저장</button>
-  <button class="tool-item" onclick="openTools('workspace')">협업 공간 이름 변경 ↗</button><button class="tool-item" id="modeToggle" onclick="toggleRoomMode()">작업 모드 설정</button><button class="tool-item" onclick="toggleRoomPin()">방 상단 고정 / 해제</button>
+  <button class="tool-item" onclick="openTools('workspace')">협업 공간 이름 변경 ↗</button><button class="tool-item" id="modeToggle" onclick="toggleRoomMode()">작업 모드 설정</button><button class="tool-item" onclick="toggleRoomPin()">방 상단 고정 / 해제</button><button class="tool-item" id="archiveThis" onclick="archiveCurrent()">현재 방 보관</button><button class="tool-item" onclick="openTools('archive')">보관된 방 복원 ↗</button>
  </section>
- <section class="tool-panel" id="panel-workspace" hidden>
+ <section class="tool-panel" id="panel-archive" hidden><p>보관된 방의 대화·문서·첨부는 유지됩니다. 복원하려는 방을 선택하세요.</p><div id="archivedList" class="tool-list"></div></section><section class="tool-panel" id="panel-workspace" hidden>
   <p>왼쪽 상단에 표시하는 협업 공간의 이름입니다. 데이터와 권한에는 영향이 없습니다.</p>
   <label>공간 이름<input id="workspaceName" maxlength="80" autocomplete="off"></label>
   <button id="workspaceNameBtn" class="tool-primary" onclick="saveWorkspace()">이름 저장</button>
@@ -486,11 +486,12 @@ function active(room,mode){return dlg.open && toolRoom===room && toolMode===mode
 function btnItem(parent,label,fn){let b=document.createElement('button');b.type='button';b.className='tool-item';b.textContent=label;b.addEventListener('click',fn);parent.append(b);}
 async function openTools(mode,id){
  clearInviteCode();toolRoom=ROOM;toolMode=mode;
- document.getElementById('toolTitle').textContent={room:'새 대화방',team:'방 구성원',docs:'방 문서',name:'대화방 이름 변경',workspace:'협업 공간 이름',invite:'방 초대 관리'}[mode];
- for(const s of ['room','team','docs','name','workspace','invite'])document.getElementById('panel-'+s).hidden=s!==mode;
+ document.getElementById('toolTitle').textContent={room:'새 대화방',team:'방 구성원',docs:'방 문서',name:'대화방 이름 변경',workspace:'협업 공간 이름',invite:'방 초대 관리',archive:'보관된 방'}[mode];
+ for(const s of ['room','team','docs','name','workspace','invite','archive'])document.getElementById('panel-'+s).hidden=s!==mode;
  status('');if(!dlg.open)dlg.showModal();
- if(mode==='room'){document.getElementById('newRoomName').value='';document.getElementById('newRoomPurpose').value='';}
- if(mode==='name'){document.getElementById('renameRoomName').value=document.getElementById('roomSel').selectedOptions[0]?.textContent||'';}
+ if(mode==='room'){document.getElementById('newRoomName').value='';document.getElementById('newRoomPurpose').value='';const list=document.getElementById('createMembers');list.replaceChildren();document.getElementById('createRoomBtn').disabled=true;try{const d=await api('/api/configured-agents');if(!active(ROOM,'room'))return;for(const a of d.agents){const label=document.createElement('label'),check=document.createElement('input');label.style.cssText='flex-direction:row;align-items:center';check.type='checkbox';check.value=a.agent_id;check.disabled=!a.configured;check.style.width='auto';label.append(check,document.createTextNode(a.display_name+(a.configured?' · 설치 감지, 로그인 미확인':' · 미설정')));list.append(label);}}catch(e){status(e.message,true);}finally{document.getElementById('createRoomBtn').disabled=false;}}
+ if(mode==='archive')try{const list=document.getElementById('archivedList');list.replaceChildren();const d=await api('/api/room-archive');if(!d.rooms.length)list.textContent='보관된 방이 없습니다.';for(const r of d.rooms)btnItem(list,r.name+' 복원',()=>restoreRoom(r));}catch(e){status(e.message,true);}
+ if(mode==='name'){document.getElementById('archiveThis').disabled=ROOM==='main';document.getElementById('renameRoomName').value=document.getElementById('roomSel').selectedOptions[0]?.textContent||'';}
  if(mode==='workspace'){const inp=document.getElementById('workspaceName'),btn=document.getElementById('workspaceNameBtn');inp.disabled=true;btn.disabled=true;try{await loadWorkspace();inp.value=workspaceName;inp.disabled=false;btn.disabled=false;}catch(e){status(e.message,true);}}
  if(mode==='team'){document.getElementById('memberList').replaceChildren();try{await loadMembers(toolRoom);}catch(e){status(e.message,true);}}
  if(mode==='invite'){document.getElementById('inviteName').value='';document.getElementById('inviteScope').value='read';document.getElementById('inviteTTL').value='60';try{await loadInvites(toolRoom);}catch(e){status(e.message,true);}}
@@ -499,9 +500,11 @@ async function openTools(mode,id){
 async function guarded(buttonId,fn){let b=document.getElementById(buttonId);if(b.disabled)return;b.disabled=true;status('저장 중...');try{await fn();}catch(e){status(e.message,true);}finally{b.disabled=false;}}
 async function createRoom(){await guarded('createRoomBtn',async()=>{
  const name=document.getElementById('newRoomName').value.trim();if(!name)throw new Error('방 이름을 입력하세요.');
- const result=await api('/api/rooms',{name,purpose:document.getElementById('newRoomPurpose').value});
+ const result=await api('/api/rooms',{name,purpose:document.getElementById('newRoomPurpose').value,member_ids:[...document.querySelectorAll('#createMembers input:checked')].map(x=>x.value)});
  closeTools();ROOM=result.room.id;localStorage.setItem('fc_room',ROOM);lastSig='';feed.replaceChildren();stickBottom=true;await loadRooms();await poll();
  });}
+async function archiveCurrent(){const room=toolRoom,name=document.getElementById('roomTitle').textContent;if(room==='main'||!confirm(name+' 방을 보관할까요? 자료는 유지되고 실행·외부 접속은 차단됩니다.'))return;try{await api('/api/room-archive',{room_id:room,archived:true,confirm_room_id:room});closeTools();ROOM='main';localStorage.setItem('fc_room',ROOM);lastSig='';feed.replaceChildren();await loadRooms();await poll();}catch(e){status(e.message,true);}}
+async function restoreRoom(r){if(!confirm(r.name+' 방을 복원할까요?'))return;try{await api('/api/room-archive',{room_id:r.id,archived:false,confirm_room_id:r.id});await loadRooms();openTools('archive');}catch(e){status(e.message,true);}}
 let workspaceName='AILY';
 function renderWorkspace(){
  const b=document.getElementById('workspaceTitle');b.replaceChildren(document.createTextNode(workspaceName+' '));
@@ -677,7 +680,7 @@ class MobileWebServer:
                 if not cand:
                     cand = str((qs.get('room_id') or [''])[0]).strip()
                 room_id = cand or srv.room_id or 'main'
-                if not srv.engine.get_room(room_id):
+                if not srv.engine.get_room(room_id) or srv.engine.room_archived(room_id):
                     return None
                 return room_id
 
@@ -698,7 +701,13 @@ class MobileWebServer:
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 room = body.get('room_id') or (qs.get('room_id') or [''])[0]
                 try:
-                    if path == '/api/rooms' and method == 'POST':
+                    if path=='/api/configured-agents' and method=='GET':
+                        out={'agents':srv.engine.configured_agents()};status=200
+                    elif path=='/api/room-archive':
+                        if method=='GET':out={'rooms':srv.room_tools.archived_rooms()}
+                        else:out={'room':srv.room_tools.set_archived(room,body)}
+                        status=200
+                    elif path == '/api/rooms' and method == 'POST':
                         out = {'room':srv.room_tools.create_room(body)}
                         status = 201
                     elif path == '/api/room-name' and method == 'POST':
@@ -811,7 +820,7 @@ class MobileWebServer:
                 if not self._is_authed():
                     return self._reply_json(401, {'error': 'unauthorized'})
                 path = urllib.parse.urlparse(self.path).path
-                if path in ('/api/room-pin','/api/room-models','/api/room-attachment','/api/room-mode','/api/room-invitations','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
+                if path in ('/api/configured-agents','/api/room-archive','/api/room-pin','/api/room-models','/api/room-attachment','/api/room-mode','/api/room-invitations','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
                     return self._room_tools_dispatch(path,'GET')
                 if path == '/':
                     body = MOBILE_HTML.encode('utf-8')
@@ -849,7 +858,7 @@ class MobileWebServer:
                     return self._reply_json(401, {'error': 'unauthorized'})
                 path = urllib.parse.urlparse(self.path).path
                 body = self._read_json(14_500_000 if path=='/api/room-attachment' else 262144)
-                if path in ('/api/room-pin','/api/room-models','/api/room-attachment','/api/room-mode','/api/room-member-remove','/api/room-invitations','/api/room-invitation-revoke','/api/rooms','/api/room-name','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
+                if path in ('/api/configured-agents','/api/room-archive','/api/room-pin','/api/room-models','/api/room-attachment','/api/room-mode','/api/room-member-remove','/api/room-invitations','/api/room-invitation-revoke','/api/rooms','/api/room-name','/api/workspace-name','/api/room-members','/api/room-documents','/api/room-document'):
                     if not isinstance(body,dict):
                         return self._reply_json(400,{'error':'invalid_json'})
                     return self._room_tools_dispatch(path,'POST',body)
@@ -868,6 +877,7 @@ class MobileWebServer:
                     if not txt:
                         return self._reply_json(400, {'error': 'empty text'})
                     cid = srv.engine.enqueue_command(room_id, 'send', txt)
+                    if cid is None:return self._reply_json(409,{'error':'room_archived'})
                     return self._reply_json(200, {'ok': True, 'id': cid, 'room_id': room_id})
                 if path == '/api/stop':
                     cid = srv.engine.enqueue_command(room_id, 'stop_all', '')

@@ -58,7 +58,7 @@ from aily_config import CONFIG
 import computer_use as cu
 import engine as eng
 import mobile_server as msrv
-from room_tools import RoomTools
+from room_tools import RoomTools, RoomToolError
 
 
 DARK_QSS = """
@@ -1022,6 +1022,7 @@ class FloatingChatWindow(QMainWindow):
         all_btn.clicked.connect(lambda: self._insert_mention('all'))
         row2.addWidget(all_btn)
         room_pin=QPushButton('방📌');room_pin.setToolTip('현재 방 상단 고정/해제');room_pin.clicked.connect(self._toggle_room_pinned);row2.addWidget(room_pin)
+        archive_btn=QPushButton('방 보관');archive_btn.clicked.connect(self._archive_rooms_dialog);row2.addWidget(archive_btn)
         member_btn=QPushButton('구성원');member_btn.clicked.connect(self._native_members);row2.addWidget(member_btn)
         h_outer.addLayout(row2)
 
@@ -1317,6 +1318,20 @@ class FloatingChatWindow(QMainWindow):
         dlg = SessionManagerDialog(self.engine, self.room_id, ssh_host=ssh_host, parent=self)
         dlg.exec()
 
+    def _archive_rooms_dialog(self):
+        tools=RoomTools(self.engine);dlg=QDialog(self);dlg.setWindowTitle('방 보관 / 복원');layout=QVBoxLayout(dlg)
+        def change(rid,name,archived):
+            if QMessageBox.question(dlg,'방 보관 / 복원',name+(' 방을 보관할까요? 자료는 유지됩니다.' if archived else ' 방을 복원할까요?'))!=QMessageBox.Yes:return
+            try:tools.set_archived(rid,{'archived':archived,'confirm_room_id':rid})
+            except RoomToolError as exc:QMessageBox.warning(dlg,'변경 실패',str(exc));return
+            if archived and rid==self.room_id:self.switch_room('main')
+            self._refresh_room_combo();dlg.accept()
+        for r in self.engine.get_rooms(include_archived=True):
+            if r['id']=='main':continue
+            archived=self.engine.room_archived(r['id']);b=QPushButton(r['name']+(' 복원' if archived else ' 보관'))
+            b.clicked.connect(lambda checked=False,rid=r['id'],name=r['name'],flag=not archived:change(rid,name,flag));layout.addWidget(b)
+        dlg.exec()
+
     def _toggle_room_pinned(self):
         self.engine.set_setting(self.room_id,'pinned','0' if self.engine.room_pinned(self.room_id) else '1');self._refresh_room_combo()
 
@@ -1441,7 +1456,7 @@ class FloatingChatWindow(QMainWindow):
 
     def switch_room(self, room_id):
         room = self.engine.get_room(room_id)
-        if not room:
+        if not room or self.engine.room_archived(room_id):
             return False
         self.room = room
         self.room_id = room['id']
@@ -1469,6 +1484,11 @@ class FloatingChatWindow(QMainWindow):
         form.addRow('담당', owner_edit)
         form.addRow('협업', collab_edit)
         form.addRow('용도', purpose_edit)
+        member_checks={}
+        for a in self.engine.configured_agents():
+            check=QCheckBox(a['display_name']+' / '+('설치 감지 (로그인 미확인)' if a['configured'] else '미설정'))
+            check.setEnabled(a['configured']);member_checks[a['agent_id']]=check
+            form.addRow('구성원 선택',check)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
@@ -1483,8 +1503,9 @@ class FloatingChatWindow(QMainWindow):
                 owner=owner_edit.text().strip(),
                 collaborators=collab_edit.text().strip(),
                 purpose=purpose_edit.text().strip(),
+                member_ids=[aid for aid,check in member_checks.items() if check.isChecked()],
             )
-        except ValueError as exc:
+        except (ValueError,RoomToolError) as exc:
             QMessageBox.warning(self, '방 추가 실패', str(exc))
             return
         self._refresh_room_combo()
@@ -1633,6 +1654,7 @@ class FloatingChatWindow(QMainWindow):
 
     def _poll_external_messages(self):
         try:
+            if self.engine.room_archived(self.room_id):self.switch_room('main');self._refresh_room_combo()
             msgs = self.engine.list_messages(self.room_id, limit=120)
             rooms = self.engine.get_rooms()
         except Exception:
@@ -1710,6 +1732,7 @@ class FloatingChatWindow(QMainWindow):
 
     def _run_proactive_checkin(self, manual=False, room_id=None):
         room_id = room_id or self.room_id
+        if self.engine.room_archived(room_id) is True:return
         now_s = time.strftime('%H:%M')
         room_workers = [mid for mid, rid in self._worker_rooms.items() if rid == room_id]
         if room_workers:
@@ -1906,6 +1929,7 @@ class FloatingChatWindow(QMainWindow):
 
     def _send_text(self, raw, attached=None, from_mobile=False, from_web=False, room_id=None):
         room_id = room_id or self.room_id
+        if self.engine.room_archived(room_id) is True:return
         self._relay_stopped_rooms.discard(room_id)
         if from_web:
             targets, cleaned = ['aily'], raw
@@ -1943,6 +1967,7 @@ class FloatingChatWindow(QMainWindow):
         cleaned = re.sub(r'^(?:\s*@[A-Za-z가-힣0-9_-]+[:,]?)+\s*', '', content).strip() or content
         prompt = f'[{display_name}] {cleaned}'
         room_id = room_id or self.room_id
+        if self.engine.room_archived(room_id) is True:return
         self._relay_stopped_rooms.discard(room_id)
         for target in targets:
             self._dispatch_target(target, prompt, relay_depth=0, requested_by='external:'+sender, room_id=room_id, restricted=True)
@@ -1980,6 +2005,7 @@ class FloatingChatWindow(QMainWindow):
     def _dispatch_target(self, target, prompt, relay_depth=0, return_to=None, image_path=None, from_aily=False,
                          requested_by=None, room_id=None, restricted=False):
         origin = room_id or self.room_id
+        if self.engine.room_archived(origin) is True:return
         viewing = origin == self.room_id
         if viewing:
             include_history = self.ctx_chk.isChecked() and not from_aily

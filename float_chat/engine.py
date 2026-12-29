@@ -1260,9 +1260,13 @@ class FloatChatEngine:
             ''', (room_id, start.timestamp(), end.timestamp()))
             return {row['provider']: dict(row) for row in rows}
 
-    def get_rooms(self):
+    def get_rooms(self, include_archived=False):
         with self._db() as c:
-            return [dict(r) for r in c.execute('SELECT * FROM rooms ORDER BY updated DESC').fetchall()]
+            condition="" if include_archived else " WHERE NOT EXISTS(SELECT 1 FROM room_settings s WHERE s.room_id=rooms.id AND s.key='archived' AND s.value='1')"
+            return [dict(r) for r in c.execute('SELECT * FROM rooms'+condition+' ORDER BY updated DESC').fetchall()]
+
+    def room_archived(self, room_id):
+        return self.get_setting(room_id,'archived','0')=='1'
 
     def get_room(self, room_id):
         with self._db() as c:
@@ -1291,7 +1295,7 @@ class FloatChatEngine:
             self.set_setting(room_id, 'purpose', purpose)
         return self.room_profile(room_id)
 
-    def create_room(self, name, workdir=None, room_id=None, owner='', collaborators='', purpose=''):
+    def create_room(self, name, workdir=None, room_id=None, owner='', collaborators='', purpose='', member_ids=()):
         title = str(name or '').strip()
         if not title:
             raise ValueError('방 이름을 입력하세요.')
@@ -1300,13 +1304,17 @@ class FloatChatEngine:
             raise ValueError(f'이미 있는 방입니다: {rid}')
         wd = validate_workdir(workdir or str(DEFAULT_WORKDIR if DEFAULT_WORKDIR.is_dir() else Path.home()))
         now = time.time()
+        from room_tools import RoomTools
+        tools=RoomTools(self)
+        members=tools.validate_initial_members(list(member_ids))
         with self._db() as c:
+            c.execute('BEGIN IMMEDIATE')
             c.execute(
                 'INSERT INTO rooms(id, name, workdir, created, updated) VALUES(?,?,?,?,?)',
                 (rid, title, str(wd), now, now),
             )
-        self.set_setting(rid,'exec_mode','read-only')
-        self.set_room_profile(rid, owner=owner, collaborators=collaborators, purpose=purpose)
+            c.executemany('INSERT INTO room_settings(room_id,key,value) VALUES(?,?,?)',[(rid,'exec_mode','read-only'),(rid,'owner_tools_private','1'),(rid,'owner',owner),(rid,'collaborators',collaborators),(rid,'purpose',purpose)])
+            tools.insert_initial_members(c,rid,members,now)
         return self.room_profile(rid)
 
     def update_room_workdir(self, room_id, raw_workdir):
@@ -1556,6 +1564,7 @@ class FloatChatEngine:
         return result
 
     def selected_room_agents(self,room_id):
+        if self.room_archived(room_id):return []
         with self._db() as c:
             exists=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_members'").fetchone()
             if not exists:return []
@@ -1563,6 +1572,7 @@ class FloatChatEngine:
         return [a['agent_id'] for a in self.configured_agents() if a['configured'] and a['agent_id'] in selected]
 
     def resolve_room_mentions(self,room_id,text,default_target='aily'):
+        if self.room_archived(room_id):return [],text
         selected=self.selected_room_agents(room_id)
         # Direct owner privileged commands stay explicit, never included in @all.
         allowed=tuple(dict.fromkeys(['aily',*selected,'ssh','cu']))
@@ -1597,6 +1607,8 @@ class FloatChatEngine:
     def enqueue_command(self, room_id, kind, payload=''):
         cid = secrets.token_hex(8)
         with self._db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if c.execute("SELECT 1 FROM room_settings WHERE room_id=? AND key='archived' AND value='1'",(room_id,)).fetchone():return None
             c.execute(
                 'INSERT INTO mobile_commands(id, room_id, kind, payload, status, created) VALUES(?,?,?,?,?,?)',
                 (cid, room_id, str(kind), redact(payload), 'pending', time.time()),
@@ -1605,6 +1617,8 @@ class FloatChatEngine:
 
     def pop_pending_commands(self, room_id):
         with self._db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if c.execute("SELECT 1 FROM room_settings WHERE room_id=? AND key='archived' AND value='1'",(room_id,)).fetchone():return []
             rows = c.execute(
                 "SELECT id, kind, payload FROM mobile_commands WHERE room_id=? AND status='pending' ORDER BY created ASC",
                 (room_id,),

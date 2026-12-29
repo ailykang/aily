@@ -117,7 +117,7 @@ class CliCompletionAndQueueTests(unittest.TestCase):
         self.assertEqual(eng.parse_mentions('클로드 지금 상태 알려줘'), (['claude'], '지금 상태 알려줘'))
         self.assertEqual(eng.parse_mentions('안티그래비티야, 확인해줘'), (['agy'], '확인해줘'))
         self.assertEqual(eng.parse_mentions('오늘 일정 정리해줘'), (['aily'], '오늘 일정 정리해줘'))
-        self.assertEqual(eng.parse_external_mentions('@all 오늘 공유합니다'), ['aily'])
+        self.assertEqual(eng.parse_external_mentions('@all 오늘 공유합니다'), [])
         self.assertEqual(eng.parse_external_mentions('@all @agy 직접 처리 부탁해요'), ['agy'])
 
         c = eng.TargetCoalescer()

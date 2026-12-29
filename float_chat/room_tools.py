@@ -68,13 +68,41 @@ class RoomTools:
         with engine._db() as c:
             c.executescript(SCHEMA)
 
-    def require_room(self, c, room_id):
+    def require_room(self, c, room_id, include_archived=False):
         if not isinstance(room_id, str) or not c.execute('SELECT 1 FROM rooms WHERE id=?', (room_id,)).fetchone():
             raise RoomToolError(404, 'room_not_found')
+        if not include_archived and c.execute("SELECT 1 FROM room_settings WHERE room_id=? AND key='archived' AND value='1'",(room_id,)).fetchone():
+            raise RoomToolError(404,'room_archived')
+
+    def validate_initial_members(self, ids):
+        if not isinstance(ids,list) or len(ids)>10 or not all(isinstance(x,str) for x in ids) or len(set(ids))!=len(ids):
+            raise RoomToolError(400,'invalid_members')
+        configured={a['agent_id']:a for a in self.engine.configured_agents() if a['configured']}
+        if any(x not in configured for x in ids):raise RoomToolError(400,'unconfigured_agent')
+        return [configured[x] for x in ids]
+
+    def insert_initial_members(self,c,rid,members,now):
+        c.executemany('INSERT INTO room_members(room_id,agent_id,display_name,role,updated) VALUES(?,?,?,?,?)',[(rid,a['agent_id'],a['display_name'],'Member',now) for a in members])
+
+    def archived_rooms(self):
+        return [{'id':r['id'],'name':r['name']} for r in self.engine.get_rooms(include_archived=True) if self.engine.room_archived(r['id'])]
+
+    def set_archived(self,room_id,body):
+        if room_id=='main' or type(body.get('archived')) is not bool or body.get('confirm_room_id')!=room_id:
+            raise RoomToolError(400,'explicit_room_confirmation_required')
+        flag=body['archived']
+        with self.engine._db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            self.require_room(c,room_id,include_archived=True)
+            if flag and (c.execute("SELECT 1 FROM messages WHERE room_id=? AND status IN ('running','streaming')",(room_id,)).fetchone() or c.execute("SELECT 1 FROM mobile_commands WHERE room_id=? AND status='pending'",(room_id,)).fetchone()):
+                raise RoomToolError(409,'room_busy')
+            c.execute("INSERT INTO room_settings(room_id,key,value) VALUES(?,'archived',?) ON CONFLICT(room_id,key) DO UPDATE SET value=excluded.value",(room_id,'1' if flag else '0'))
+        return {'id':room_id,'archived':flag}
 
     def create_room(self, body):
         name = display_title(body.get('name',''), 'name')
         purpose = clean(body.get('purpose',''), 'purpose', 250)
+        members=self.validate_initial_members(body.get('member_ids',[]))
         # Owner web route cannot select arbitrary filesystem/workdir or exec permissions.
         rid = 'room-' + secrets.token_hex(8)
         now = time.time()
@@ -87,6 +115,7 @@ class RoomTools:
             c.execute('BEGIN IMMEDIATE')
             c.execute('INSERT INTO rooms(id,name,workdir,created,updated) VALUES(?,?,?,?,?)',(rid,name,wd,now,now))
             c.executemany('INSERT INTO room_settings(room_id,key,value) VALUES(?,?,?)', [(rid,'owner','owner'),(rid,'purpose',purpose),(rid,'exec_mode','read-only'),(rid,'owner_tools_private','1')])
+            self.insert_initial_members(c,rid,members,now)
         return {'id':rid,'name':name,'owner':'owner','purpose':purpose,'exec_mode':'read-only'}
 
     def rename_room(self, room_id,body):

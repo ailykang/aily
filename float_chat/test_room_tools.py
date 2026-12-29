@@ -66,6 +66,43 @@ class P0Tests(unittest.TestCase):
         self.assertEqual(self.req('/api/rooms',{'name':'x'},header=False)[0],401)
         self.assertEqual(self.req('/api/rooms?token=synthetic-owner-credential',{'name':'x'},header=False)[0],403)
         self.assertEqual(self.req('/api/rooms',{'name':'x'},origin='https://foreign.invalid')[0],403)
+    def test_create_with_members_and_archive(self):
+        with patch.object(self.eng,'configured_agents',return_value=[{'agent_id':'codex','display_name':'Codex','configured':True},{'agent_id':'claude','display_name':'Claude','configured':False}]):
+            before=len(self.eng.get_rooms())
+            self.assertEqual(self.req('/api/rooms',{'name':'Invalid','member_ids':['claude']})[0],400)
+            self.assertEqual(len(self.eng.get_rooms()),before)
+            code,res=self.req('/api/rooms',{'name':'Archive demo','member_ids':['codex']})
+            self.assertEqual(code,201);rid=res['room']['id']
+            self.assertEqual(self.eng.selected_room_agents(rid),['codex'])
+            self.assertEqual(self.eng.get_setting(rid,'exec_mode'),'read-only')
+            self.assertEqual(self.eng.pop_pending_commands(rid),[])
+            native=self.eng.create_room('Native fixture',workdir=self.tmp.name,member_ids=['codex'])['id']
+            self.assertEqual(self.eng.selected_room_agents(native),['codex'])
+            self.assertFalse(ext_api.can_access_room({'rooms':['*']},native,self.db))
+            doc=self.req('/api/room-documents',self.doc_body(rid))[1]['document']
+            guest=self.req('/api/room-invitations',{'room_id':rid,'display_name':'Fixture guest','permissions':['read']})[1]['invitation']
+            self.eng.add_message(rid,'user','user','retained history')
+            payload={'room_id':rid,'archived':True,'confirm_room_id':rid}
+            self.assertEqual(self.req('/api/room-archive',dict(payload,confirm_room_id='other'))[0],400)
+            self.assertEqual(self.req('/api/room-archive',dict(payload,room_id='main',confirm_room_id='main'))[0],400)
+            self.assertEqual(self.req('/api/room-archive',payload,origin='https://foreign.invalid')[0],403)
+            self.eng.enqueue_command(rid,'send','pending test')
+            self.assertEqual(self.req('/api/room-archive',payload)[0],409)
+            self.eng.pop_pending_commands(rid)
+            self.assertEqual(self.req('/api/room-archive',payload)[0],200)
+            self.assertNotIn(rid,[r['id'] for r in self.eng.get_rooms()])
+            self.assertEqual(self.eng.resolve_room_mentions(rid,'@all hi')[0],[])
+            self.assertFalse(ext_api.can_access_room({'rooms':['*']},rid,self.db))
+            self.assertEqual(self.req('/api/messages?room_id='+rid)[0],404)
+            self.assertEqual(self.req('/api/send',{'room_id':rid,'text':'blocked'})[0],404)
+            self.assertIn(self.req('/api/guest/accept',{'invite_code':guest['invite_code']},header=False)[0],(401,403,404))
+            self.assertEqual(self.eng.enqueue_command(rid,'send','blocked'),None)
+            self.assertIn(rid,[r['id'] for r in self.req('/api/room-archive')[1]['rooms']])
+            self.assertEqual(self.req('/api/room-archive',dict(payload,archived=False))[0],200)
+            self.assertIn(rid,[r['id'] for r in self.eng.get_rooms()])
+            self.assertEqual(self.eng.list_messages(rid)[-1]['content'],'retained history')
+            self.assertEqual(self.req('/api/room-document?room_id='+rid+'&id='+doc['id'])[1]['document']['title'],doc['title'])
+
     def test_membership_is_metadata_only(self):
         rid=self.new_room()
         code,res=self.req('/api/room-members',{'room_id':rid,'agent_id':'codex','display_name':'Codex','role':'reviewer','permissions':['approve']})

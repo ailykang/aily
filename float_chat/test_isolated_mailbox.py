@@ -56,6 +56,7 @@ class IsolatedMailboxAndSevenRoomTests(unittest.TestCase):
         for rid, name in SEVEN_ROOMS:
             if rid != "main":
                 self.engine.create_room(name, workdir=str(root), room_id=rid)
+                self.engine.set_setting(rid,"owner_tools_private","0")  # legacy fixture
 
         self.room_secrets = {}
         for rid in SEVEN_ROOM_IDS:

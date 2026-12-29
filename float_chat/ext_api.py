@@ -113,7 +113,7 @@ def can_access_room(agent, room_id, db_path=None):
     # continue to cover existing legacy rooms; they do not silently expand here.
     if db_path is not None:
         with _connect(db_path) as conn:
-            flag = conn.execute("SELECT value FROM room_settings WHERE room_id=? AND key='owner_tools_private'", (room_id,)).fetchone()
+            flag = conn.execute("SELECT value FROM room_settings WHERE room_id=? AND key IN ('owner_tools_private','archived') AND value='1'", (room_id,)).fetchone()
         if flag and flag[0] == '1':
             return False
     allowed = agent_rooms(agent)
@@ -329,7 +329,8 @@ def make_handler(
             sender = agent["agent_id"]
             meta = json.dumps({"external_agent": True, "display_name": agent["name"]}, ensure_ascii=False)
             with _connect(db_path) as conn:
-                exists = conn.execute("SELECT 1 FROM rooms WHERE id = ?", (room_id,)).fetchone()
+                conn.execute('BEGIN IMMEDIATE')
+                exists = conn.execute("SELECT 1 FROM rooms WHERE id = ? AND NOT EXISTS(SELECT 1 FROM room_settings s WHERE s.room_id=rooms.id AND s.key='archived' AND s.value='1')", (room_id,)).fetchone()
                 if not exists:
                     return self._json(404, {"error": "room_not_found"})
                 conn.execute(
@@ -349,7 +350,8 @@ def make_handler(
                     },
                     ensure_ascii=False,
                 )
-                eng.FloatChatEngine(db_path=db_path).enqueue_command(room_id, "ext_trigger", trigger_payload)
+                triggered=bool(eng.FloatChatEngine(db_path=db_path).enqueue_command(room_id, "ext_trigger", trigger_payload))
+                if not triggered:targets=[]
             return self._json(
                 201,
                 {

@@ -154,6 +154,7 @@ class MobileRoomTests(unittest.TestCase):
         self.db_path = Path(self.tmp.name) / "mobile.sqlite3"
         self.engine = eng.FloatChatEngine(db_path=self.db_path)
         self.engine.create_room("개발 공용", workdir=self.tmp.name, room_id="dev")
+        self.engine.set_setting("dev","owner_tools_private","0")  # legacy pre-private-room fixture
         self.engine.add_message("main", "user", "user", "메인만")
         self.engine.add_message("dev", "user", "user", "개발만")
         self.engine.set_session_id("main", "claude", "sess-main")
@@ -218,6 +219,7 @@ class ExtApiRoomScopeTests(unittest.TestCase):
         self.tokens_path = Path(self.tmp.name) / "ext_api_tokens.local.json"
         self.engine = eng.FloatChatEngine(db_path=self.db_path)
         self.engine.create_room("개발 공용", workdir=self.tmp.name, room_id="dev")
+        self.engine.set_setting("dev","owner_tools_private","0")  # legacy pre-private-room fixture
         self.legacy = ext_api.issue_token("legacy_bot", "LegacyBot", tokens_file=self.tokens_path)
         self.scoped = ext_api.issue_token(
             "dev_bot", "DevBot", tokens_file=self.tokens_path, rooms=["dev"]

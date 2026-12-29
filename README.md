@@ -235,6 +235,7 @@ Keep this beta on loopback. Remote collaborator use needs a separately reviewed 
 
 - **Enter** sends a message; **Shift+Enter** starts a new line. IME composition is not submitted.
 - **Members**: select installed or configured local providers for this room; role labels are descriptive only. Click members to insert a mention. `@all` addresses only the selected configured local members; an empty roster never invokes every CLI. External agents require explicit separately scoped credentials.
+- **Create room**: select configured local members when creating a private room; membership does not execute anything or grant outside access. Archive an idle room to hide it and block routing/guest access; restore it when needed. History/documents/attachments remain intact. Main cannot be archived.
 - **Room list**: red unread counts are per room and persist locally; opening and reading a room clears that room. Pin frequently used rooms above the others. Workspace and room names are display labels.
 - **Composer**: attach a file or paste an image (up to 10 MiB; PNG, JPEG, WebP, PDF, TXT, MD, CSV). Attachments are stored in the current local room, not automatically sent to a model.
 - **Room settings**: choose model presets, or explicitly authorize this room's work mode. New rooms start read-only; selecting members or roles never grants work execution. Browser stop is scoped to the current room.
