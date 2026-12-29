@@ -10,9 +10,9 @@
 ![Zero Relay](https://img.shields.io/badge/External%20Agent%20API-Native%20HTTPS-111111)
 
 <p align="center">
-  <img src="docs/images/demo.gif" alt="AILY 플로팅 톡방 시연 GIF: 무료 로컬 AI 분류 → Codex 구현 → Claude 교차 검토 → 미검증 Skill 저장" width="520" />
+  <img src="docs/images/room-desktop-current.png" alt="브라우저 톡방 베타: 방 목록, 대화, 문서 카드" width="900" />
   <br />
-  <sub><em>실제 PySide6 <code>float_chat</code> UI에서 더미 저장소(<code>demo-shop</code>)로 촬영한 14초 동작 시연: 무료 로컬 1차 분류 → Codex 수정 → Claude 교차 검토 → 미검증 Skill 저장.</em></sub>
+  <sub>선택형 브라우저 톡방 베타의 실제 화면(가상 대화 데이터). 기본 설치되는 기존 네이티브 톡방은 아래에 별도로 표시했습니다.</sub>
 </p>
 
 AILY는 Windows PC에서 돌아가는 **로컬 우선(Local-First) 멀티 AI 오케스트레이터**입니다.
@@ -25,7 +25,7 @@ AILY는 Windows PC에서 돌아가는 **로컬 우선(Local-First) 멀티 AI 오
 flowchart LR
   User["사용자 (Windows PC / 모바일)"] --> Web["AILY 웹 작업공간 (127.0.0.1:8765)"]
   User --> Chat["AILY 톡방 (float_chat · SQLite)"]
-  User -. "Tailscale 사설망" .-> Mobile["모바일 관제 (mobile_server.py)"]
+  User -. "선택형 동일 PC 브라우저" .-> Mobile["브라우저 톡방 (127.0.0.1:8770)"]
   Mobile --> Chat
 
   Web --> LocalLLM["로컬 모델 서버 (127.0.0.1:8790 · llama.cpp)"]
@@ -44,11 +44,13 @@ flowchart LR
 
 - **로컬 우선**: 대화·문서 색인·기억이 모두 내 PC(SQLite)에 저장됩니다. 기본 서버는 `127.0.0.1`에만 열립니다.
 - **비용 절감**: 무료 로컬 모델이 먼저 답하고, 고성능 추론·구현이 필요할 때만 유료 CLI에 범위를 좁혀 위임한 뒤 결과를 Skill로 축적합니다.
-- **승인 경계**: 삭제·배포·외부 전송처럼 되돌리기 어려운 일은 사용자 승인 없이 넘기지 않습니다.
+- **승인 중심 흐름**: 작업 허용 모드나 자동 릴레이를 켜기 전에 범위를 확인하세요. 프롬프트 지침 자체가 실행 권한을 차단하는 것은 아닙니다. 되돌리기 어려운 작업은 직접 승인 여부를 확인하세요.
 
-![톡방 예시 화면: 로컬 AI가 Codex와 Claude에게 일을 나누고 결과를 정리한다](docs/images/talkroom.png)
-
-*예시 화면입니다. 대화 내용은 설명용으로 만든 것입니다.*
+<p align="center">
+  <img src="docs/images/room-native-current.png" alt="기본 Windows 네이티브 플로팅 톡방" width="400" />
+  <br />
+  <sub>기본 Windows AILY 톡방(기존 PySide6 네이티브 UI, 가상 대화 데이터).</sub>
+</p>
 
 ---
 
@@ -81,7 +83,7 @@ Cloudflare·Tailscale·Mac·외부 서버 없이 설치하고 같은 PC에서 �
 1. **내려받아 압축을 풉니다.** 이 페이지 위쪽의 초록색 **Code** 버튼 → **Download ZIP**으로 받고, 압축을 푼 폴더의 `install.cmd`를 두 번 클릭합니다. 검은 설치 창에 `[1/5] Python과 PC 사양을 확인합니다`가 표시됩니다.
 2. **PC 확인과 서버 설치를 기다립니다.** Python이 준비되어 있으면 `[2/5]`에서 톡방 구성 요소를 준비하고, `[3/5]`에서 PC에 맞는 공식 llama.cpp를 받습니다.
 3. **추천 모델을 확인합니다.** `[4/5]`에서 모델 이름, Hugging Face 다운로드 주소, 파일 크기가 나옵니다. `y`를 입력하고 Enter를 누르면 다운로드가 시작됩니다.
-4. **브라우저에서 시작합니다.** `[5/5]`에서 바탕화면과 시작 메뉴에 **AILY**, **AILY 톡방**을 만들고 브라우저를 엽니다. 첫 화면에서 모델 파일과 서버 상태를 확인합니다. `PC 모델 서버 켜짐`이 표시되면 대화를 시작할 수 있습니다.
+4. **브라우저에서 시작합니다.** `[5/5]`에서 바탕화면과 시작 메뉴에 **AILY**, **AILY 톡방**을 만들고 로컬 AI 작업공간(8765)을 엽니다. 기존 네이티브 톡방은 별도로 **AILY 톡방** 바로가기를 실행하세요. 첫 화면에서 모델 파일과 서버 상태를 확인합니다. `PC 모델 서버 켜짐`이 표시되면 대화를 시작할 수 있습니다.
 
 기본 설치 위치는 `%LOCALAPPDATA%\AILY`입니다. 설치 폴더를 바꾸려면 압축을 푼 폴더에서 PowerShell을 열고 아래 명령을 실행합니다.
 
@@ -139,7 +141,7 @@ Cloudflare·Tailscale·Mac·외부 서버 없이 설치하고 같은 PC에서 �
 
 ### 3단계 · 고급: 모바일 관제 · 화면 조작 · 외부 AI 에이전트 연결
 
-- **모바일 관제 (`📱`)**: Tailscale 사설망 전용 모바일 웹(`mobile_server.py`)에서 톡방 진행 상황을 실시간으로 보고 지시·중지할 수 있습니다.
+- **선택형 브라우저 톡방 (`📱`)**: 같은 PC의 루프백 주소에서 기존 톡방을 열고 방 관리·문서·게스트 베타를 사용할 수 있습니다. 원격 연결은 별도 고급 설정입니다.
 - **화면 캡처·자동 조작 (`📸` / `@cu`)**: `📸` 버튼으로 화면을 캡처해 질문하거나 `@cu`로 화면 조작(`ESC` 즉시 중단)을 맡길 수 있습니다.
 - **순정 외부 AI 에이전트 API (`ext_api.py` · 중계 서비스 불필요)**: 별도 제3자 채팅 중계나 클라우드 메일함 폴링 없이, 내 PC의 `float_chat`이 직접 안전한 인바운드 HTTP API(`127.0.0.1:8771`)를 열어 외부 클라우드 에이전트(호스팅 에이전트, 커스텀 봇 등)를 단톡방 멤버로 초대합니다.
   - **로컬 토큰 인증 (`Bearer`)**: 에이전트별 토큰은 `float_chat/ext_api_tokens.local.json`(Git 제외)에만 저장됩니다. 토큰에 `rooms`가 없으면 `main`만 봅니다.
@@ -221,13 +223,21 @@ python float_chat\ext_api.py --issue guest_writer "Guest Writer" --scope mailbox
 
 Mac 게이트웨이, SSH 터널, 환경변수, 고급 설치는 별도 설명서에 있습니다. [고급 설명서](docs/ADVANCED.md)
 
-## Room workspace beta
+## 선택형 브라우저 톡방 (베타)
 
-[Room management, Markdown documents, and guest invitation beta guide](docs/ROOM_WORKSPACE_BETA.md). 기존 Windows 데스크톱 및 로컬 기억 동작은 그대로입니다.
+방 관리, 구성원·역할, Markdown 문서 기능을 브라우저 화면에서 쓰고 싶을 때 켭니다. Windows PC 한 대로 충분하며 Mac, Tailscale, Cloudflare가 필요하지 않습니다. 기본 로컬 AI 작업공간(8765)과 별도이며 초기 설정은 꺼져 있습니다.
+
+1. 네이티브 **AILY 톡방**을 닫습니다. 기본 설치 폴더 `%LOCALAPPDATA%\AILY`의 `aily_config.json`에서 `"enable_mobile": true`로 바꾸고 다른 기존 설정은 그대로 둡니다. 파일이 없으면 `aily_config.example.json`을 복사해 `aily_config.json`으로 만듭니다.
+2. **AILY 톡방**을 다시 실행하고 상단 휴대폰(📱) 아이콘에서 접속 주소를 복사해 **같은 PC**의 브라우저에 붙여넣습니다. 소유자 인증정보가 들어간 주소이므로 다른 사람에게 공유하지 않습니다. 브라우저 톡방은 `127.0.0.1:8770`에서 실행됩니다.
+3. 방 만들기·이름 설정, 구성원(역할 설정 및 클릭 시 멘션 입력), 문서(Markdown 생성·열기·수정)를 이용합니다. 멘션 클릭만으로 전송되지는 않습니다.
+4. 같은 PC에서 게스트를 시험할 경우, 공유 전용 방을 만들어 **구성원 → 초대 코드 관리**를 열고 권한·유효 시간을 선택합니다. 별도 브라우저 프로필에서 `http://127.0.0.1:8770/guest`를 열어 일회용 코드를 입력합니다. 참여 이후 대화만 표시하며 메시지 작성 권한은 직접 부여해야 합니다. 게스트 작성은 AI 실행을 호출하지 않습니다. 소유자 초대 관리자에서 회수할 수 있습니다. 계정·이메일 본인 인증은 아직 적용되지 않았습니다.
+
+일반 사용자에게 원격연결은 필수가 아닙니다. 이 베타는 로컬 전용으로 유지하고 HTTP 소유자 콘솔을 인터넷에 직접 노출하지 마세요. 안전한 원격 연결은 별도 검토가 필요합니다. [베타 기능 및 보안 안내](docs/ROOM_WORKSPACE_BETA.md)를 참고하세요.
 
 <p align="center">
-  <img src="docs/images/room-team-beta.png" alt="Owner room role management (synthetic test data)" width="630" />
-  <img src="docs/images/room-mobile-beta.png" alt="Mobile room document card and mention draft (synthetic test data)" width="220" />
+  <img src="docs/images/room-team-beta.png" alt="브라우저 톡방 구성원 관리" width="560" />
+  <img src="docs/images/room-mobile-beta.png" alt="Mobile browser room workspace" width="190" />
+  <img src="docs/images/room-document-current.png" alt="모바일 Markdown 편집기" width="220" />
 </p>
 
-Actual browser screenshots with synthetic sample data. No private rooms or credentials.
+가상 데이터를 넣은 실제 브라우저 화면입니다. 실제 개인 대화·인증정보 및 모델 실행은 포함하지 않습니다.

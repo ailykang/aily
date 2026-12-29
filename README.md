@@ -10,9 +10,9 @@
 ![Zero Relay](https://img.shields.io/badge/External%20Agent%20API-Native%20HTTPS-111111)
 
 <p align="center">
-  <img src="docs/images/demo.gif" alt="AILY floating talk room demo: local LLM triages, delegates to Codex and Claude, and saves a reusable Skill" width="520" />
+  <img src="docs/images/room-desktop-current.png" alt="Optional browser workspace with rooms, team messages and a document card" width="900" />
   <br />
-  <sub><em>14-second walkthrough rendered directly from the real PySide6 <code>float_chat</code> UI (sanitized <code>demo-shop</code> sample): local triage ($0) → Codex fix → Claude cross-review → Unverified Skill saved.</em></sub>
+  <sub>Current optional browser workspace beta (same PC; synthetic sample messages, not live agent execution). The default installed native talk room is shown below.</sub>
 </p>
 
 **AILY** is a **local-first multi-AI orchestrator for Windows** built to save paid AI quota without giving up power.
@@ -26,7 +26,7 @@ It also ships with a **native inbound External Agent API (`float_chat/ext_api.py
 flowchart LR
   User["User (Windows PC / Mobile)"] --> Web["AILY Web Workspace (127.0.0.1:8765)"]
   User --> Chat["AILY Talk Room (float_chat · SQLite)"]
-  User -. "Tailscale Private Mesh" .-> Mobile["Mobile Console (mobile_server.py)"]
+  User -. "Opt-in same-PC browser" .-> Mobile["Browser Room Console (127.0.0.1:8770)"]
   Mobile --> Chat
 
   Web --> LocalLLM["Local Model Server (127.0.0.1:8790 · llama.cpp)"]
@@ -45,11 +45,13 @@ flowchart LR
 
 - **Local-First by Default**: Chats, document indexes, memory, and Skills stay in local SQLite on `127.0.0.1`.
 - **Save Paid AI Quota**: Free local LLM triages first; paid CLIs only run narrowly scoped tasks, and their answers are cached as reusable Skills.
-- **Explicit Approval Boundary**: Irreversible actions (deletions, deployments, external sends) are never auto-delegated without user confirmation.
+- **Approval-aware workflow**: Review scope and settings before enabling work mode or automatic agent relay. Prompt guidance is not an authorization boundary. Confirm irreversible actions yourself.
 
-![Talk room illustration: local AI delegates tasks to Codex and Claude and summarizes results](docs/images/talkroom.png)
-
-*Illustrative mockup screen showing multi-AI hand-offs in `float_chat`.*
+<p align="center">
+  <img src="docs/images/room-native-current.png" alt="Default Windows native floating talk room" width="400" />
+  <br />
+  <sub>Default Windows AILY Talk Room (native PySide6 UI, synthetic sample messages).</sub>
+</p>
 
 ---
 
@@ -78,7 +80,7 @@ No Cloudflare, Tailscale, Mac, or public server is required. Install the local m
 1. Click **Code → Download ZIP** on GitHub, extract it, and double-click **`install.cmd`**.
 2. Wait while `[1/5]`–`[3/5]` verify Python, prepare `float_chat`, and download the official `llama.cpp` server matching your hardware.
 3. Confirm the recommended model download (`y` + Enter) in `[4/5]`.
-4. `[5/5]` creates Desktop / Start Menu shortcuts (**AILY**, **AILY 톡방**) and opens the browser workspace. Once the local model server shows ready, start chatting.
+4. `[5/5]` creates Desktop / Start Menu shortcuts (**AILY**, **AILY 톡방**) and opens the local AI workspace (port 8765). Once the model server shows ready, start chatting. Open the separate **AILY Talk Room** desktop shortcut for the native chat (default).
 
 Default install directory is `%LOCALAPPDATA%\AILY`. To customize:
 
@@ -135,7 +137,7 @@ To uninstall shortcuts and model tasks while preserving your chats, config, and 
 
 ### Tier 3 · Advanced: Mobile Console, Screen Assist & Native External Agent API
 
-- **Mobile Control (`📱`)**: Monitor live output, send messages, or stop runs from your phone over a private Tailscale network (`float_chat/mobile_server.py`).
+- **Optional browser room console (`📱`)**: Same-PC loopback access to your live talk room, with room tools and scoped guest beta. Remote access is an advanced separate setup.
 - **Screen Capture & Computer Use (`📸` / `@cu`)**: Attach a screenshot to a question or delegate guarded screen actions (press `ESC` anytime to abort).
 - **Native External Agent API (`float_chat/ext_api.py`, Zero Relay)**: Expose a lightweight Bearer-authenticated HTTP API on `127.0.0.1:8771` so external cloud agents or custom bots can read rooms and post replies directly into `float_chat`.
   - **Local Token Store**: Issued Bearer tokens stay only in `float_chat/ext_api_tokens.local.json` (git-ignored). Tokens without a `rooms` list can access `main` only.
@@ -217,13 +219,21 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
 See [LICENSE](LICENSE).
 
-## Room workspace beta
+## Optional browser room workspace (beta)
 
-The optional mobile web console now includes room creation, naming, team roles, Markdown documents, and scoped guest invitations. See [beta guide and security notes](docs/ROOM_WORKSPACE_BETA.md). Existing Windows desktop and local memory behavior is unchanged.
+Use this when you prefer a browser layout, room/team management and Markdown documents. You do not need a Mac, Tailscale or Cloudflare when using the same Windows PC. It is distinct from the local AI workspace on port 8765, and remains disabled by default.
+
+1. Close the native AILY Talk Room. In the install directory (`%LOCALAPPDATA%\AILY` by default), edit `aily_config.json` to set `"enable_mobile": true` (preserve existing fields). If no config exists, copy `aily_config.example.json` to `aily_config.json` first.
+2. Reopen **AILY Talk Room**. Click its phone icon (📱), copy the local access address and paste it into your browser on the **same PC**. The address contains the owner credential: keep it private. The room console uses `127.0.0.1:8770` and the initial private link authenticates the browser.
+3. Create or rename rooms, change the workspace display name, use **Members** to set descriptive roles/click mentions, and **Documents** to create or edit room Markdown.
+4. For a guest test on this PC, use **Members → invitation code management**, choose a separate shareable room, permission and expiry, and create a one-time code. In a separate browser profile, open `http://127.0.0.1:8770/guest` and enter the code. The guest can read only post-acceptance messages in that room; posts require explicit permission and do not trigger agents. Revoke from the owner invitation manager. The invite code is bearer authentication, not verified identity.
+
+Keep this beta on loopback. Remote collaborator use needs a separately reviewed secure connection and is not required for ordinary local use. Do not expose the HTTP owner console directly. See the [security and beta guide](docs/ROOM_WORKSPACE_BETA.md).
 
 <p align="center">
-  <img src="docs/images/room-team-beta.png" alt="Owner room role management (synthetic test data)" width="630" />
-  <img src="docs/images/room-mobile-beta.png" alt="Mobile room document card and mention draft (synthetic test data)" width="220" />
+  <img src="docs/images/room-team-beta.png" alt="Browser room team management demo" width="560" />
+  <img src="docs/images/room-mobile-beta.png" alt="Mobile browser room workspace" width="190" />
+  <img src="docs/images/room-document-current.png" alt="Mobile Markdown editor demo" width="220" />
 </p>
 
-Actual browser screenshots with synthetic sample data. No private rooms or credentials.
+Current browser screenshots from synthetic test data; no actual private rooms, credentials or model execution.
