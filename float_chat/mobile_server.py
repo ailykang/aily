@@ -427,7 +427,7 @@ async function poll() {
       const st = (m.status === 'running' || m.status === 'streaming') ? ' · 진행 중...' : '';
       const initial = Array.from(lbl || "?")[0];
       const session = m.session_ref && /^[a-f0-9]{16}$/.test(m.id) ? `<button type="button" class="tool-item" data-session-id="${m.id}">세션에서 보기</button>` : '';
-      return `<article class="${cls}" style="--sender:${c}"><span class="avatar" aria-hidden="true">${esc(initial)}</span><div class="meta"><span class="sender">${esc(lbl)}</span><span class="time">${fmtTime(m.created)}${st}</span></div><div class="bubble">${esc(m.content)}${session}</div></article>`;
+      return `<article class="${cls}" style="--sender:${c}"><span class="avatar" aria-hidden="true">${esc(initial)}</span><div class="meta"><span class="sender">${esc(lbl)}</span><span class="time">${fmtTime(m.created)}${st}</span></div><div class="bubble">${esc(m.content)}${(m.meta?.external_mentions||[]).map(x=>`<small style="display:block">${esc("@"+x.target+" · 멘션 기록 (알림 발송 미확인)")}</small>`).join("")}${session}</div></article>`;
     }).join('');
     for(const button of feed.querySelectorAll('[data-session-id]'))button.addEventListener('click',()=>showMessageSession(requestedRoom,button.dataset.sessionId));
     for(const button of feed.querySelectorAll('[data-attachment-id]'))button.addEventListener('click',()=>openAttachment(requestedRoom,button.dataset.attachmentId));

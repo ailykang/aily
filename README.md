@@ -255,3 +255,7 @@ Keep normal offline/native setup unchanged. For optional extra browser security,
 </p>
 
 Current browser screenshots from synthetic test data; no actual private rooms, credentials or model execution.
+
+### External post receipt status
+
+The legacy `triggered` and `targets` fields describe local provider queueing only. The additive `local_triggered` and `local_targets` fields make that explicit. `external_mentions` records explicit external handles with `status: "mentioned"` and `delivery_verified: false`; a standalone installation does not promise an external notification transport or delivery. A successful post is not proof that an external assistant was woken.

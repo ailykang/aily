@@ -21,6 +21,7 @@ import argparse
 from contextlib import contextmanager
 import hmac
 import json
+import re
 import secrets
 import sqlite3
 import sys
@@ -86,6 +87,20 @@ def issue_token(agent_id, display_name, tokens_file=None, rooms=None, scope=None
     path.write_text(json.dumps(tokens, ensure_ascii=False, indent=2), encoding="utf-8")
     return token
 
+
+def external_mention_status(content, sender, private_room=False):
+    """Receipt-time observation only. Never send or schedule notifications here."""
+    tags=set(re.findall(r"(?<![\w@])@([\w-]+)",content,re.I))
+    tags={tag.lower() for tag in tags}
+    tags-= {"aily","codex","claude","agy","grok","all","user","owner","system"}
+    out=[]
+    for tag in sorted(tags):
+        target = "dot" if tag in {"dot","닷츠","엘리닷","엘리"} else tag
+        if any(row["target"]==target for row in out):continue
+        status="mentioned"
+        # No external wake transport is promised by the public standalone API.
+        out.append({"target":target,"status":status,"delivery_verified":False})
+    return out
 
 def agent_rooms(agent):
     """None means every room. Missing rooms keeps existing tokens on main only; explicit [] denies all rooms."""
@@ -323,11 +338,12 @@ def make_handler(
             eng = _ensure_engine()
             targets = [t for t in eng.parse_external_mentions(content, explicit_mentions=explicit_mentions) if t in eng.FloatChatEngine(db_path=db_path).selected_room_agents(room_id)]
             triggered = bool(targets)
+            external_status = external_mention_status(content, agent["agent_id"])
 
             msg_id = secrets.token_hex(8)
             now = time.time()
             sender = agent["agent_id"]
-            meta = json.dumps({"external_agent": True, "display_name": agent["name"]}, ensure_ascii=False)
+            meta = json.dumps({"external_agent": True, "display_name": agent["name"], "external_mentions": external_status}, ensure_ascii=False)
             with _connect(db_path) as conn:
                 conn.execute('BEGIN IMMEDIATE')
                 exists = conn.execute("SELECT 1 FROM rooms WHERE id = ? AND NOT EXISTS(SELECT 1 FROM room_settings s WHERE s.room_id=rooms.id AND s.key='archived' AND s.value='1')", (room_id,)).fetchone()
@@ -360,6 +376,9 @@ def make_handler(
                     "room_id": room_id,
                     "sender": sender,
                     "triggered": triggered,
+                    "local_triggered": triggered,
+                    "local_targets": targets,
+                    "external_mentions": external_status,
                     "targets": targets,
                     "created": now,
                 },
