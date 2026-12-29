@@ -445,9 +445,22 @@ class SshWorker(QThread):
 class ComposerTextEdit(QTextEdit):
     submit_requested = Signal()
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._composing = False
+
+    def inputMethodEvent(self, event):
+        self._composing = bool(event.preeditString())
+        super().inputMethodEvent(event)
+
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
-            self.submit_requested.emit()
+            if self._composing:
+                super().keyPressEvent(event)
+                return
+            if not event.isAutoRepeat():
+                self.submit_requested.emit()
+            event.accept()
             return
         super().keyPressEvent(event)
 

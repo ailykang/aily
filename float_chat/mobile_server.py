@@ -267,7 +267,7 @@ MOBILE_HTML = r"""<!DOCTYPE html>
     <button type="button" class="mention-toggle" aria-label="파일 첨부" onclick="document.getElementById('attachFile').click()">＋</button><input type="file" hidden id="attachFile" accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.md,.csv"><div class="compose-field"><textarea id="txt" aria-label="메시지 입력" placeholder="메시지를 입력하세요"></textarea>
       <button class="mention-toggle" type="button" aria-controls="mentions" aria-expanded="false" aria-label="에이전트 호출 목록" onclick="toggleMentions(this)">@</button>
     </div>
-    <button class="send" aria-label="전송" title="전송" onclick="sendMsg()"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12L20 4L16 20L12 12L4 12Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 12L20 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+    <button class="send" aria-label="전송" title="전송 (Enter · Shift+Enter 줄바꿈)" onclick="sendMsg()"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12L20 4L16 20L12 12L4 12Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 12L20 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
   </div>
 </div>
 <dialog id="roomTools" class="tool-dialog" aria-labelledby="toolTitle">
@@ -439,14 +439,29 @@ async function uploadAttachment(file){if(!file)return;if(file.size>10*1024*1024)
 async function openAttachment(room,id){try{const d=await api('/api/room-attachment?room_id='+encodeURIComponent(room)+'&id='+encodeURIComponent(id));const a=d.attachment;const bytes=Uint8Array.from(atob(a.data),c=>c.charCodeAt(0));const blob=new Blob([bytes],{type:a.mime});const u=URL.createObjectURL(blob);if(a.mime.startsWith('image/')){const dialog=document.createElement('dialog'),pic=document.createElement('img'),close=document.createElement('button');pic.src=u;pic.alt=a.name;pic.style.maxWidth='80vw';pic.style.maxHeight='70vh';close.textContent='닫기';close.onclick=()=>{dialog.close();dialog.remove();};dialog.append(pic,close);document.body.append(dialog);dialog.showModal();}const link=document.createElement('a');link.href=u;link.download=a.name;link.click();setTimeout(()=>URL.revokeObjectURL(u),30000);}catch(e){alert(e.message);}}
 document.getElementById('attachFile').onchange=e=>{const f=e.target.files[0];e.target.value='';uploadAttachment(f);};
 document.getElementById('txt').addEventListener('paste',e=>{const f=[...(e.clipboardData?.files||[])].find(x=>x.type.startsWith('image/'));if(f){e.preventDefault();uploadAttachment(f);}});
+const composer=document.getElementById('txt'), sendButton=document.querySelector('button.send');
+let composing=false, sending=false;
+composer.addEventListener('compositionstart',()=>{composing=true;});
+composer.addEventListener('compositionend',()=>{composing=false;});
+composer.addEventListener('keydown',e=>{
+  if(e.key!=='Enter'||e.shiftKey||e.isComposing||composing||e.keyCode===229)return;
+  e.preventDefault();
+  if(!e.repeat)sendMsg();
+});
 async function sendMsg() {
-  const el = document.getElementById('txt');
-  const text = el.value.trim();
-  if (!text) return;
-  el.value = '';
-  stickBottom = true;
-  await fetch('/api/send', { method: 'POST', headers: hdrs(), body: JSON.stringify({ text, room_id: ROOM }) });
-  setTimeout(poll, 250);
+  if(composing||sending)return;
+  const draft=composer.value, text=draft.trim(), room=ROOM;
+  if(!text)return;
+  sending=true;sendButton.disabled=true;
+  try {
+    const r=await fetch('/api/send',{method:'POST',headers:hdrs(),body:JSON.stringify({text,room_id:room})});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    if(ROOM===room&&composer.value===draft)composer.value='';
+    stickBottom=true;
+    setTimeout(poll,250);
+  } catch(e) {
+    alert('전송 결과를 확인할 수 없습니다. 대화방을 확인한 뒤 다시 시도하세요.');
+  } finally {sending=false;sendButton.disabled=false;}
 }
 async function stopAll() {
   await fetch('/api/stop', { method: 'POST', headers: hdrs(), body: JSON.stringify({ room_id: ROOM }) });
@@ -577,7 +592,11 @@ async function api(path,body){const r=await fetch(path,{method:body===undefined?
 function leave(message='참여를 종료했습니다. 다시 참여하려면 소유자에게 새 코드를 요청하세요.'){token='';canPost=false;clearInterval(timer);timer=null;$('login').hidden=false;$('chat').hidden=true;$('feed').replaceChildren();$('content').value='';say(message);}
 async function poll(){try{const d=await api('/api/guest/messages');if(!token)return;const feed=$('feed');feed.replaceChildren();for(const m of d.messages){const item=document.createElement('article'),meta=document.createElement('small');meta.textContent=(m.sender.startsWith('guest-')?'게스트':m.sender)+' · '+new Date(m.created*1000).toLocaleTimeString();item.append(meta,document.createTextNode(m.content));feed.append(item);}}catch(e){if([401,403,404].includes(e.status))leave('초대가 만료되었거나 회수되었습니다.');else say('연결을 다시 확인 중입니다.');}}
 $('join').onclick=async()=>{const code=$('code').value.trim();if(!code)return say('초대 코드를 입력하세요.');$('join').disabled=true;try{const d=await api('/api/guest/accept',{invite_code:code});token=d.guest.access_token;canPost=d.guest.permissions.includes('post');$('code').value='';const r=await api('/api/guest/room');$('room').textContent=r.room.name;$('access').textContent=(canPost?'읽기·메시지 작성':'읽기 전용')+' · 참여 이전 대화는 표시되지 않습니다.';$('login').hidden=true;$('chat').hidden=false;$('post').hidden=!canPost;say('');await poll();timer=setInterval(poll,2000);}catch(e){token='';$('code').value='';say(e.message);}finally{$('join').disabled=false;}};
-$('post').onsubmit=async e=>{e.preventDefault();if(!canPost||!token)return;const content=$('content').value.trim();if(!content)return;const button=e.submitter;button.disabled=true;try{await api('/api/guest/messages',{content});$('content').value='';await poll();}catch(e){say(e.message);}finally{button.disabled=false;}};
+let guestComposing=false,guestSending=false;
+$('content').addEventListener('compositionstart',()=>{guestComposing=true;});
+$('content').addEventListener('compositionend',()=>{guestComposing=false;});
+$('content').addEventListener('keydown',e=>{if(e.key!=='Enter'||e.shiftKey||e.isComposing||guestComposing||e.keyCode===229)return;e.preventDefault();if(!e.repeat&&!guestSending&&canPost&&token)$('post').requestSubmit();});
+$('post').onsubmit=async e=>{e.preventDefault();if(!canPost||!token||guestComposing||guestSending)return;const draft=$('content').value,content=draft.trim();if(!content)return;const button=$('post').querySelector('button[type=submit]');guestSending=true;button.disabled=true;try{await api('/api/guest/messages',{content});if($('content').value===draft)$('content').value='';await poll();}catch(e){say(e.message);}finally{guestSending=false;button.disabled=false;}};
 $('leave').onclick=()=>leave();
 </script></body></html>"""
 
