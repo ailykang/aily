@@ -154,6 +154,8 @@ MOBILE_HTML = r"""<!DOCTYPE html>
   .room-nav button::before{content:attr(data-initial);background:#e9eef4;color:#64768a;border-radius:14px;width:39px;height:39px;display:grid;place-items:center;font-weight:800;font-size:16px}
   .room-nav button[aria-current="true"]::before{background:#d0e3fa;color:#225eab}
   .room-nav button[aria-current="true"]{background:#eff5fd;color:#1655a7}
+  .unread-badge{display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:0 6px;border-radius:999px;background:#d92d3f;color:#fff;font-size:12px;font-weight:800;margin-left:auto;flex:none}
+  .room-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   header {padding:13px var(--gutter);min-height:68px}
   .header-title {flex-direction:row;align-items:center;gap:10px}
   header h1{font-size:21px;letter-spacing:-.5px}
@@ -347,7 +349,7 @@ async function loadRooms() {
     const data = await r.json();
     const rooms = data.rooms || [];
     const sel = document.getElementById('roomSel');
-    sel.innerHTML = rooms.map(rm => `<option value="${esc(rm.id)}">${esc(rm.name || rm.id)}</option>`).join('');
+    sel.replaceChildren(...rooms.map(rm=>{const o=document.createElement('option');o.value=rm.id;o.dataset.name=rm.name||rm.id;o.dataset.unread=String(rm.unread||0);o.textContent=o.dataset.name+(rm.unread?' ('+rm.unread+')':'');return o;}));
     if (![...sel.options].some(o => o.value === ROOM)) ROOM = (rooms[0] && rooms[0].id) || 'main';
     sel.value = ROOM;
     localStorage.setItem('fc_room', ROOM);
@@ -361,13 +363,14 @@ function renderRoomNav() {
   for (const option of sel.options) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.textContent = option.textContent;
-    btn.dataset.initial = Array.from(option.textContent.trim())[0] || "A";
+    const name=document.createElement('span');name.className='room-name';name.textContent=option.dataset.name||option.textContent;btn.append(name);
+    const count=Number(option.dataset.unread)||0;if(count){const badge=document.createElement('span');badge.className='unread-badge';badge.textContent=count>99?'99+':String(count);badge.setAttribute('aria-label',count+' unread messages');btn.append(badge);}
+    btn.dataset.initial = Array.from(name.textContent.trim())[0] || "A";
     if (option.value === ROOM) btn.setAttribute('aria-current', 'true');
     btn.addEventListener('click', () => {sel.value = option.value; changeRoom();});
     nav.append(btn);
   }
-  document.getElementById('roomTitle').textContent = sel.selectedOptions[0]?.textContent || '멀티 AI 톡방';
+  document.getElementById('roomTitle').textContent = sel.selectedOptions[0]?.dataset.name || '멀티 AI 톡방';
   document.getElementById('roomAvatar').textContent = Array.from(document.getElementById('roomTitle').textContent.trim())[0] || 'A';
 }
 function changeRoom() {
@@ -395,6 +398,14 @@ function fmtTime(ts) {
 function esc(s) {
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
+let acknowledged=new Map();
+async function acknowledgeRoom(room,msgs){
+  if(!msgs.length||document.hidden||room!==ROOM)return;
+  const ids=msgs.filter(m=>m.sender!=='user'&&m.role!=='user').map(m=>m.id);
+  if(!ids.length)return;const signature=ids.join('|');if(acknowledged.get(room)===signature)return;
+  const r=await fetch('/api/room-read',{method:'POST',headers:hdrs(),body:JSON.stringify({room_id:room,message_ids:ids})});
+  if(r.ok){acknowledged.set(room,signature);await loadRooms();}
+}
 async function poll() {
   try {
     const requestedRoom=ROOM;
@@ -406,7 +417,7 @@ async function poll() {
     const sig = msgs.map(m => m.id + ':' + m.status + ':' + (m.content || '').length).join('|');
     document.getElementById('status').dataset.state = 'ok';
     document.getElementById('status').textContent = '실시간 동기화 중 · 메시지 ' + msgs.length + '건';
-    if (sig === lastSig) return;
+    if (sig === lastSig) { if(!document.hidden && stickBottom) await acknowledgeRoom(requestedRoom,msgs); return; }
     lastSig = sig;
     feed.innerHTML = msgs.map(m => {
       if(m.sender==='system' && m.meta?.event==='room_document_created' && /^[a-f0-9]{32}$/.test(m.meta.document_id||'')){
@@ -421,6 +432,7 @@ async function poll() {
     }).join('');
     for(const button of feed.querySelectorAll('[data-doc-id]')) button.addEventListener('click',()=>openTools('docs',button.dataset.docId));
     if (stickBottom) feed.scrollTop = feed.scrollHeight;
+    if(!document.hidden && stickBottom && requestedRoom===ROOM) await acknowledgeRoom(requestedRoom,msgs);
   } catch (e) {
     document.getElementById('status').dataset.state = 'error';
     document.getElementById('status').textContent = 'PC 연결 대기 중...';
@@ -537,7 +549,7 @@ async function saveDocument(){await guarded('saveDocBtn',async()=>{
  });}
 
 loadRooms().then(poll);loadWorkspace().catch(()=>{});
-setInterval(poll, 1500);
+setInterval(poll, 1500);setInterval(loadRooms,3000);
 </script>
 </body>
 </html>
@@ -758,8 +770,9 @@ class MobileWebServer:
                     self.wfile.write(body)
                     return
                 if path == '/api/rooms':
+                    counts=srv.engine.unread_counts()
                     rooms = [
-                        {'id': r['id'], 'name': r.get('name') or r['id'], 'workdir': r.get('workdir') or ''}
+                        {'id': r['id'], 'name': r.get('name') or r['id'], 'workdir': r.get('workdir') or '', 'unread':counts.get(r['id'],0)}
                         for r in srv.engine.get_rooms()
                     ]
                     rooms.sort(key=lambda r: (r['id'] != 'main', r['name'], r['id']))
@@ -786,9 +799,13 @@ class MobileWebServer:
                     if not isinstance(body,dict):
                         return self._reply_json(400,{'error':'invalid_json'})
                     return self._room_tools_dispatch(path,'POST',body)
-                if path in ('/api/send','/api/stop','/api/checkin','/api/post'):
+                if path in ('/api/send','/api/stop','/api/checkin','/api/post','/api/room-read'):
                     if not self._owner_tools(): return self._reply_json(403,{'error':'owner_header_required'})
                     if self.headers.get('Content-Type','').split(';',1)[0].strip().lower()!='application/json' or not isinstance(body,dict): return self._reply_json(400,{'error':'invalid_json'})
+                if path=='/api/room-read':
+                    try: count=srv.engine.mark_room_read(body.get('room_id'),body.get('message_ids'))
+                    except ValueError:return self._reply_json(400,{'error':'invalid_read_ack'})
+                    return self._reply_json(200,{'ok':True,'unread':count})
                 room_id = self._room_id(body)
                 if path in ('/api/send', '/api/stop', '/api/checkin', '/api/post') and not room_id:
                     return self._reply_json(404, {'error': 'room_not_found'})

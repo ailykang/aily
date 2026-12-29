@@ -226,6 +226,28 @@ class P0Tests(unittest.TestCase):
         c.enqueue_pending('codex','same',restricted=True,requested_by='peer')
         self.assertTrue(c.pop_pending('codex')['meta']['restricted'])
 
+    def test_unread_per_room_persistence_and_guest_isolation(self):
+        rid=self.new_room(); other=self.new_room()
+        mine=self.eng.add_message(rid,'user','user','own')
+        first=self.eng.add_message(rid,'codex','assistant','new reply')
+        later=self.eng.add_message(rid,'claude','assistant','later reply')
+        self.eng.add_message(other,'aily','assistant','other room')
+        self.assertEqual(self.eng.unread_counts().get(rid),2)
+        self.assertEqual(self.req('/api/room-read',{'room_id':rid,'message_ids':[first['id']]})[1]['unread'],1)
+        self.assertEqual(self.eng.unread_counts().get(other),1)
+        self.assertEqual(engine.FloatChatEngine(db_path=self.db).unread_counts().get(rid),1)
+        self.assertEqual(self.req('/api/room-read',{'room_id':other,'message_ids':[later['id']]})[1]['unread'],1)
+        self.assertEqual(self.req('/api/room-read',{'room_id':rid,'message_ids':[later['id']]},header=False)[0],401)
+        self.assertEqual(self.req('/api/room-read',{'room_id':rid,'message_ids':[later['id']]},origin='https://foreign.invalid')[0],403)
+        self.assertEqual(self.req('/api/room-read',{'room_id':rid,'message_ids':[later['id']]})[1]['unread'],0)
+        self.eng.clear_room_messages(rid);self.eng.add_message(rid,'aily','assistant','after clear')
+        self.assertEqual(self.eng.unread_counts().get(rid),1)
+        inv=self.req('/api/room-invitations',{'room_id':rid,'display_name':'Guest','permissions':['read'],'ttl_minutes':60})[1]['invitation']
+        token=self.req('/api/guest/accept',{'invite_code':inv['invite_code']},header=False)[1]['guest']['access_token']
+        self.assertEqual(self.req('/api/rooms',header=False,bearer=token)[0],401)
+        self.assertEqual(self.req('/api/room-read',{'room_id':rid,'message_ids':[later['id']]},header=False,bearer=token)[0],401)
+        self.assertNotIn('unread',self.req('/api/guest/room',header=False,bearer=token)[1]['room'])
+
     def test_failed_event_rolls_back_document(self):
         rid=self.new_room()
         with self.eng._db() as c:c.execute("CREATE TRIGGER fixture_fail_event BEFORE INSERT ON messages WHEN NEW.sender='system' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;")

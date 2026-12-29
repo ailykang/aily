@@ -1182,6 +1182,21 @@ class FloatChatEngine:
                 value TEXT NOT NULL,
                 PRIMARY KEY (room_id, key)
             );
+            CREATE TABLE IF NOT EXISTS room_unread_events(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                message_id TEXT NOT NULL UNIQUE
+            );
+            CREATE INDEX IF NOT EXISTS idx_unread_room_seq ON room_unread_events(room_id,seq);
+            CREATE TABLE IF NOT EXISTS room_read_cursors(
+                reader TEXT NOT NULL, room_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                PRIMARY KEY(reader,room_id)
+            );
+            CREATE TRIGGER IF NOT EXISTS fc_unread_on_insert AFTER INSERT ON messages
+                WHEN NEW.role <> 'user' AND NEW.sender <> 'user'
+                BEGIN INSERT OR IGNORE INTO room_unread_events(room_id,message_id) VALUES(NEW.room_id,NEW.id); END;
+            CREATE TRIGGER IF NOT EXISTS fc_unread_on_delete AFTER DELETE ON messages
+                BEGIN DELETE FROM room_unread_events WHERE message_id=OLD.id; END;
             CREATE TABLE IF NOT EXISTS mobile_commands(
                 id TEXT PRIMARY KEY,
                 room_id TEXT NOT NULL,
@@ -1525,6 +1540,27 @@ class FloatChatEngine:
                 d['meta'] = {}
             out.append(d)
         return out
+
+    def unread_counts(self):
+        """One local owner identity, shared across the desktop and owner browser."""
+        with self._db() as c:
+            rows=c.execute("""SELECT e.room_id,COUNT(*) AS unread FROM room_unread_events e
+                LEFT JOIN room_read_cursors r ON r.reader='owner' AND r.room_id=e.room_id
+                WHERE e.seq>COALESCE(r.seq,0) GROUP BY e.room_id""").fetchall()
+            return {r['room_id']:r['unread'] for r in rows}
+
+    def mark_room_read(self,room_id,message_ids):
+        """Acknowledge only events actually delivered for this room, never newer undelivered events."""
+        if not isinstance(message_ids,list) or len(message_ids)>120 or any(not isinstance(i,str) or len(i)>128 for i in message_ids):
+            raise ValueError('invalid read acknowledgement')
+        with self._db() as c:
+            if not c.execute('SELECT 1 FROM rooms WHERE id=?',(room_id,)).fetchone():raise ValueError('unknown room')
+            if message_ids:
+                params=','.join('?' for _ in message_ids)
+                seq=c.execute('SELECT COALESCE(MAX(seq),0) FROM room_unread_events WHERE room_id=? AND message_id IN ('+params+')',(room_id,*message_ids)).fetchone()[0]
+                c.execute("""INSERT INTO room_read_cursors(reader,room_id,seq) VALUES('owner',?,?)
+                    ON CONFLICT(reader,room_id) DO UPDATE SET seq=MAX(seq,excluded.seq)""",(room_id,seq))
+        return self.unread_counts().get(room_id,0)
 
     def clear_room_messages(self, room_id):
         with self._db() as c:

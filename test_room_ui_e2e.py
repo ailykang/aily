@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as td:
     page=browser.new_page(viewport={'width':width,'height':height})
     errors=[];posts=[];external=[]
     page.on('pageerror',lambda e:errors.append(str(e)))
-    page.on('request',lambda r:posts.append(r.url) if r.method=='POST' else None)
+    page.on('request',lambda r:posts.append(r.url) if r.method=='POST' and '/api/room-read' not in r.url else None)
     page.on('request',lambda r:external.append(r.url) if not r.url.startswith(url) else None)
     page.goto(url+'/?token=synthetic-owner-credential')
     page.locator('#roomTitle').wait_for()

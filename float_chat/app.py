@@ -181,6 +181,19 @@ def _make_tray_icon():
     return QIcon(pm)
 
 
+def _unread_icon(count):
+    if not count: return QIcon()
+    pm=QPixmap(36,24); pm.fill(Qt.transparent)
+    painter=QPainter(pm); painter.setRenderHint(QPainter.Antialiasing)
+    painter.setBrush(QColor('#d92d3f')); painter.setPen(Qt.NoPen)
+    label=str(count) if count<=99 else '99+'
+    width=24 if count<10 else 34
+    painter.drawRoundedRect(0,1,width,22,11,11)
+    painter.setPen(QColor('#ffffff')); font=painter.font();font.setBold(True);font.setPixelSize(13);painter.setFont(font)
+    painter.drawText(0,1,width,22,Qt.AlignCenter,label);painter.end()
+    return QIcon(pm)
+
+
 class AilyWorker(QThread):
     chunk_ready = Signal(str, str)       # msg_id, text
     finished_reply = Signal(str, dict)   # msg_id, result
@@ -1321,6 +1334,7 @@ class FloatingChatWindow(QMainWindow):
     def _refresh_room_combo(self):
         current = self.room_id
         self.room_cb.blockSignals(True)
+        self.room_cb.setIconSize(QSize(36,24))
         self.room_cb.clear()
         rooms = sorted(self.engine.get_rooms(), key=lambda r: (r['id'] != 'main', r['name'], r['id']))
         for room in rooms:
@@ -1331,6 +1345,19 @@ class FloatingChatWindow(QMainWindow):
         self.room_cb.setCurrentIndex(idx if idx >= 0 else 0)
         self.room_cb.blockSignals(False)
         self._refresh_room_meta()
+        self._refresh_unread_badges()
+
+    def _refresh_unread_badges(self):
+        counts=self.engine.unread_counts()
+        for i in range(self.room_cb.count()):
+            rid=self.room_cb.itemData(i); count=counts.get(rid,0)
+            self.room_cb.setItemIcon(i,_unread_icon(count))
+            self.room_cb.setItemData(i,f'{count} unread messages' if count else '',Qt.ToolTipRole)
+
+    def _ack_visible_room(self,messages):
+        if self.isVisible() and not self.isMinimized() and self._stick_bottom:
+            self.engine.mark_room_read(self.room_id,[m['id'] for m in messages])
+        self._refresh_unread_badges()
 
     def _refresh_room_meta(self):
         profile = self.engine.room_profile(self.room_id)
@@ -1379,6 +1406,7 @@ class FloatingChatWindow(QMainWindow):
         self.room_id = room['id']
         self.workdir = room['workdir']
         self._cu_stop_events.setdefault(self.room_id, threading.Event())
+        self._stick_bottom=True
         self._refresh_room_combo()
         self._apply_room_controls()
         self._load_history()
@@ -1572,6 +1600,7 @@ class FloatingChatWindow(QMainWindow):
             if m['id'] not in self._seen_msg_ids:
                 sub = (m.get('meta') or {}).get('subtitle', '')
                 self._append_bubble_widget(m, subtitle=sub)
+        self._ack_visible_room(msgs)
         for room in rooms:
             try:
                 cmds = self.engine.pop_pending_commands(room['id'])
@@ -1704,6 +1733,7 @@ class FloatingChatWindow(QMainWindow):
         else:
             for m in msgs:
                 self._append_bubble_widget(m)
+        self._ack_visible_room(msgs)
 
     def _restart_app(self):
         if self._workers:

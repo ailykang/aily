@@ -116,6 +116,17 @@ class RoomUiIsolationTests(unittest.TestCase):
         self.assertGreaterEqual(self.win.room_cb.count(), 2)
         self.assertIn("담당", self.win.room_meta_lbl.text())
 
+    def test_native_unread_badge_and_room_ack(self):
+        self.engine.add_message('dev','codex','assistant','fixture unread')
+        self.win._refresh_unread_badges()
+        idx=self.win.room_cb.findData('dev')
+        self.assertFalse(self.win.room_cb.itemIcon(idx).isNull())
+        self.assertEqual(self.engine.unread_counts()['dev'],1)
+        self.win.show();self.app.processEvents();self.win.switch_room('dev');self.app.processEvents()
+        self.win._ack_visible_room(self.engine.list_messages('dev'))
+        self.assertNotIn('dev',self.engine.unread_counts())
+        self.assertTrue(self.win.room_cb.itemIcon(idx).isNull())
+
     def test_switch_room_does_not_mix_history_or_stop_other_room_workers(self):
         self.engine.add_message("main", "user", "user", "메인 기록")
         self.engine.add_message("dev", "user", "user", "개발 기록")
@@ -177,6 +188,7 @@ class MobileRoomTests(unittest.TestCase):
         status, data = self._json("GET", "/api/rooms")
         self.assertEqual(status, 200)
         self.assertEqual([r["id"] for r in data["rooms"]], ["main", "dev"])
+        self.assertEqual([r["unread"] for r in data["rooms"]],[0,0])
         _, main_msgs = self._json("GET", "/api/messages?room_id=main")
         _, dev_msgs = self._json("GET", "/api/messages?room_id=dev")
         self.assertEqual([m["content"] for m in main_msgs["messages"]], ["메인만"])
