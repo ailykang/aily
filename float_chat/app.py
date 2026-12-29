@@ -1621,8 +1621,9 @@ class FloatingChatWindow(QMainWindow):
         self.jump_btn.setVisible(False)
 
     def _open_session_view(self, msg_id, sender, running):
-        meta = self.engine.message_meta(msg_id)
-        sid = meta.get('session_id') or self.engine.get_session_id(self.room_id, sender)
+        message = self.engine.get_message(msg_id)
+        ref = eng.message_session_ref(message)
+        sid = ref['session_id'] if ref and message['room_id'] == self.room_id and ref['provider'] == sender else None
         py = Path(sys.executable).with_name('python.exe')  # 톡방은 pythonw 로 떠서 콘솔이 없다
         argv, note = eng.session_open_command(sender, sid, running, python_exe=str(py) if py.exists() else None)
         if not argv:
@@ -2206,7 +2207,7 @@ class FloatingChatWindow(QMainWindow):
         sid = res.get('session_id')
 
         usage = res.get('usage') or {}
-        meta = {'session_id': sid, 'elapsed': elapsed}
+        meta = {'session_id': sid, 'elapsed': elapsed, 'session_remote': bool(res.get('session_remote'))}
         if usage:
             meta['usage'] = usage
         self.engine.update_message(msg_id, content=out, status=status, meta=meta)

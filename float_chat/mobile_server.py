@@ -12,7 +12,7 @@ from pathlib import Path
 from aily_config import CONFIG
 from room_tools import RoomTools, RoomToolError
 from owner_totp import OwnerTOTP, AuthError
-from engine import AGENT_MODEL_PRESETS
+from engine import AGENT_MODEL_PRESETS, message_session_ref
 
 BASE_DIR = Path(__file__).resolve().parent
 TOKEN_FILE = BASE_DIR / 'mobile_access.key'
@@ -411,7 +411,7 @@ async function poll() {
     const data = await r.json();
     if(requestedRoom!==ROOM || data.room_id!==ROOM) return;
     const msgs = data.messages || [];
-    const sig = msgs.map(m => m.id + ':' + m.status + ':' + (m.content || '').length).join('|');
+    const sig = msgs.map(m => m.id + ':' + m.status + ':' + (m.content || '').length + ':' + (m.session_ref?.session_id || '')).join('|');
     document.getElementById('status').dataset.state = 'ok';
     document.getElementById('status').textContent = '실시간 동기화 중 · 메시지 ' + msgs.length + '건';
     if (sig === lastSig) { if(!document.hidden && stickBottom) await acknowledgeRoom(requestedRoom,msgs); return; }
@@ -426,8 +426,10 @@ async function poll() {
       const lbl = m.role==='guest' ? (m.meta?.display_name||'초대 손님')+' · 게스트' : (LABELS[m.sender] || m.sender);
       const st = (m.status === 'running' || m.status === 'streaming') ? ' · 진행 중...' : '';
       const initial = Array.from(lbl || "?")[0];
-      return `<article class="${cls}" style="--sender:${c}"><span class="avatar" aria-hidden="true">${esc(initial)}</span><div class="meta"><span class="sender">${esc(lbl)}</span><span class="time">${fmtTime(m.created)}${st}</span></div><div class="bubble">${esc(m.content)}</div></article>`;
+      const session = m.session_ref && /^[a-f0-9]{16}$/.test(m.id) ? `<button type="button" class="tool-item" data-session-id="${m.id}">세션에서 보기</button>` : '';
+      return `<article class="${cls}" style="--sender:${c}"><span class="avatar" aria-hidden="true">${esc(initial)}</span><div class="meta"><span class="sender">${esc(lbl)}</span><span class="time">${fmtTime(m.created)}${st}</span></div><div class="bubble">${esc(m.content)}${session}</div></article>`;
     }).join('');
+    for(const button of feed.querySelectorAll('[data-session-id]'))button.addEventListener('click',()=>showMessageSession(requestedRoom,button.dataset.sessionId));
     for(const button of feed.querySelectorAll('[data-attachment-id]'))button.addEventListener('click',()=>openAttachment(requestedRoom,button.dataset.attachmentId));
     for(const button of feed.querySelectorAll('[data-doc-id]')) button.addEventListener('click',()=>openTools('docs',button.dataset.docId));
     if (stickBottom) feed.scrollTop = feed.scrollHeight;
@@ -436,6 +438,17 @@ async function poll() {
     document.getElementById('status').dataset.state = 'error';
     document.getElementById('status').textContent = 'PC 연결 대기 중...';
   }
+}
+async function showMessageSession(room,id){
+  try {
+    const d=await api('/api/message-session?room_id='+encodeURIComponent(room)+'&message_id='+encodeURIComponent(id));
+    if(room!==ROOM)return;
+    const dialog=document.createElement('dialog'), title=document.createElement('h3'), note=document.createElement('p'), ref=document.createElement('input'), close=document.createElement('button');
+    title.textContent='세션에서 보기 · '+(LABELS[d.provider]||d.provider);
+    note.textContent='이 메시지의 실제 세션 ID입니다. 모바일에서는 세션 기록을 전송하거나 실행하지 않습니다. 해당 PC의 AILY 데스크톱에서 같은 메시지의 세션 버튼을 눌러 보세요.';
+    ref.readOnly=true;ref.value=d.session_id;ref.setAttribute('aria-label','세션 ID');ref.addEventListener('focus',()=>ref.select());
+    close.textContent='닫기';close.onclick=()=>dialog.close();dialog.addEventListener('close',()=>dialog.remove());dialog.append(title,note,ref,close);document.body.append(dialog);dialog.showModal();
+  }catch(e){if(room===ROOM)alert(e.message);}
 }
 async function uploadAttachment(file){if(!file)return;if(file.size>10*1024*1024){alert('최대 10MB');return;}if(!confirm('현재 방에 파일을 첨부하시겠습니까? AI 실행은 하지 않습니다.'))return;const room=ROOM;const reader=new FileReader();reader.onload=async()=>{try{await api('/api/room-attachment',{room_id:room,name:file.name,data:String(reader.result).split(',')[1]});if(room===ROOM){lastSig='';await poll();}}catch(e){alert(e.message);}};reader.readAsDataURL(file);}
 async function openAttachment(room,id){try{const d=await api('/api/room-attachment?room_id='+encodeURIComponent(room)+'&id='+encodeURIComponent(id));const a=d.attachment;const bytes=Uint8Array.from(atob(a.data),c=>c.charCodeAt(0));const blob=new Blob([bytes],{type:a.mime});const u=URL.createObjectURL(blob);if(a.mime.startsWith('image/')){const dialog=document.createElement('dialog'),pic=document.createElement('img'),close=document.createElement('button');pic.src=u;pic.alt=a.name;pic.style.maxWidth='80vw';pic.style.maxHeight='70vh';close.textContent='닫기';close.onclick=()=>{dialog.close();dialog.remove();};dialog.append(pic,close);document.body.append(dialog);dialog.showModal();}const link=document.createElement('a');link.href=u;link.download=a.name;link.click();setTimeout(()=>URL.revokeObjectURL(u),30000);}catch(e){alert(e.message);}}
@@ -888,11 +901,27 @@ class MobileWebServer:
                     ]
                     rooms.sort(key=lambda r: (not r['pinned'],r['id'] != 'main', r['name'], r['id']))
                     return self._reply_json(200, {'ok': True, 'rooms': rooms})
+                if path == '/api/message-session':
+                    if not self._owner_tools():return self._reply_json(403, {'error':'owner_header_required'})
+                    room_id = self._room_id()
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    msg_id = (qs.get('message_id') or [''])[0]
+                    if not room_id or not msg_id or not qs.get('room_id'):
+                        return self._reply_json(404, {'error':'session_not_found'})
+                    msg = srv.engine.get_message(msg_id)
+                    ref = message_session_ref(msg)
+                    if not ref or msg.get('room_id') != room_id:
+                        return self._reply_json(404, {'error':'session_not_found'})
+                    return self._reply_json(200, {'ok':True, **ref})
                 if path == '/api/messages':
                     room_id = self._room_id()
                     if not room_id:
                         return self._reply_json(404, {'error': 'room_not_found'})
                     msgs = srv.engine.list_messages(room_id, limit=80)
+                    if self._owner_tools():
+                        for msg in msgs:
+                            ref = message_session_ref(msg)
+                            if ref:msg['session_ref'] = ref
                     return self._reply_json(200, {'ok': True, 'room_id': room_id, 'messages': msgs})
                 if path == '/api/health':
                     return self._reply_json(200, {'ok': True, 'host': srv.host, 'port': srv.port})

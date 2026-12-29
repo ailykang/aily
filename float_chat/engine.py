@@ -575,6 +575,20 @@ def completion_alert(who, status, output, elapsed, still_running):
     return None
 
 
+def message_session_ref(message):
+    """Exact local CLI session recorded on an assistant message, never room fallback."""
+    if not isinstance(message, dict) or message.get('role') != 'assistant':
+        return None
+    provider = message.get('sender')
+    meta = message.get('meta')
+    if provider not in ('claude', 'codex', 'agy') or not isinstance(meta, dict) or meta.get('external_agent') or meta.get('session_remote'):
+        return None
+    sid = meta.get('session_id')
+    if not isinstance(sid, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', sid):
+        return None
+    return {'provider': provider, 'session_id': sid}
+
+
 def session_log_path(provider, session_id, home=None):
     """작업 중인 세션의 기록 파일(JSONL). 없으면 None."""
     home = Path(home or Path.home())
@@ -1951,6 +1965,7 @@ class FloatChatEngine:
                 'status': 'failed' if failed else 'done',
                 'returncode': rc,
                 'session_id': sid,
+                'session_remote': bool(ssh_host),
                 'output': output or f'[응답 없음 · rc={rc}]',
                 'elapsed': round(time.monotonic() - t0, 2),
                 'usage': usage,
@@ -2074,6 +2089,7 @@ class FloatChatEngine:
             t_err.start()
 
             new_sid = None if existing_sid == SESSION_LAST else existing_sid
+            bound_sid = None
             text_parts = []
             final_override = None
             timed_out = False
@@ -2094,6 +2110,10 @@ class FloatChatEngine:
                 if proc.stdout:
                     for raw_line in proc.stdout:
                         sid, piece, note = parse_stream_json_line(provider, raw_line, on_event=observe_event)
+                        if sid and sid != bound_sid:
+                            # Bind only stream-observed identity to this exact message.
+                            self.update_message(msg_id, meta={**self.message_meta(msg_id), 'session_id': sid})
+                            bound_sid = sid
                         if sid and sid != new_sid:
                             new_sid = sid
                             if use_session:

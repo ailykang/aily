@@ -326,6 +326,27 @@ class P0Tests(unittest.TestCase):
             self.assertEqual(self.eng.get_agent_models(rid)['codex'],'o3')
             self.assertEqual(self.eng.get_agent_models(other)['codex'],'')
 
+    def test_exact_local_message_session_owner_only(self):
+        rid=self.new_room();other=self.new_room()
+        self.eng.set_session_id(rid,'codex','latest-other-session')
+        for provider in ('codex','claude','agy'):
+            msg=self.eng.add_message(rid,provider,'assistant','fixture',meta={'session_id':'exact-session-123'})
+            path='/api/message-session?room_id='+rid+'&message_id='+msg['id']
+            code,out=self.req(path);self.assertEqual(code,200)
+            self.assertEqual(out,{'ok':True,'provider':provider,'session_id':'exact-session-123'})
+            self.assertEqual(self.req(path,header=False)[0],401)
+            self.assertEqual(self.req(path,header=False,cookie=True)[0],403)
+            self.assertEqual(self.req(path,origin='https://foreign.invalid')[0],403)
+            self.assertEqual(self.req(path.replace(rid,other))[0],404)
+            self.assertEqual(self.req(path.replace('room_id='+rid+'&',''))[0],404)
+        for sender,role,meta in [('codex','assistant',{}),('codex','assistant',{'session_id':'../path'}),('codex','assistant',{'session_id':'abc','external_agent':True}),('codex','assistant',{'session_id':'abc','session_remote':True}),('codex','user',{'session_id':'abc'}),('grok','assistant',{'session_id':'abc'})]:
+            msg=self.eng.add_message(rid,sender,role,'fixture',meta=meta)
+            self.assertEqual(self.req('/api/message-session?room_id='+rid+'&message_id='+msg['id'])[0],404)
+        messages=self.req('/api/messages?room_id='+rid)[1]['messages']
+        self.assertEqual(len([m for m in messages if m.get('session_ref')]),3)
+        self.assertFalse(any(m.get('session_ref') for m in self.req('/api/messages?room_id='+rid,header=False,cookie=True)[1]['messages']))
+        self.assertEqual(self.eng.pop_pending_commands(rid),[])
+
     def test_failed_event_rolls_back_document(self):
         rid=self.new_room()
         with self.eng._db() as c:c.execute("CREATE TRIGGER fixture_fail_event BEFORE INSERT ON messages WHEN NEW.sender='system' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;")
