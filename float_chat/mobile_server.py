@@ -893,9 +893,9 @@ class MobileWebServer:
             def _worker_dispatch(self,path):
                 if self.headers.get('Content-Type','').split(';',1)[0].strip().lower()!='application/json':
                     return self._reply_json(400,{'error':'invalid_json'})
+                body=self._read_json(65536)
                 origin=self.headers.get('Origin','')
                 if origin:return self._reply_json(403,{'error':'native_worker_only'})
-                body=self._read_json(65536)
                 if not isinstance(body,dict):return self._reply_json(400,{'error':'invalid_json'})
                 auth=self.headers.get('Authorization','')
                 token=auth[7:].strip() if auth.startswith('Bearer ') else ''
