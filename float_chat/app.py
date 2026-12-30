@@ -62,7 +62,6 @@ import computer_use as cu
 import engine as eng
 import mobile_server as msrv
 from room_tools import RoomTools, RoomToolError
-from remote_workers import RemoteWorkers
 
 
 DARK_QSS = """
@@ -1682,7 +1681,7 @@ class FloatingChatWindow(QMainWindow):
 
     def _append_bubble_widget(self, msg, subtitle=''):
         meta = msg.get('meta') or {}
-        if (meta.get('external_agent') or meta.get('remote_worker')) and meta.get('display_name') and msg['sender'] not in eng.PROVIDER_LABELS:
+        if meta.get('external_agent') and meta.get('display_name') and msg['sender'] not in eng.PROVIDER_LABELS:
             eng.PROVIDER_LABELS[msg['sender']] = str(meta['display_name']).strip()
             eng.PROVIDER_COLORS.setdefault(msg['sender'], '#84cc16' if msg['sender'] == 'pickle' else '#0ea5e9')
         wrap = QWidget()
@@ -1893,7 +1892,6 @@ class FloatingChatWindow(QMainWindow):
         QApplication.instance().quit()
 
     def _stop_all(self):
-        RemoteWorkers(self.engine).cancel_room(self.room_id)
         self._stop_room(self.room_id)
 
     def _stop_room(self, room_id):
@@ -1991,16 +1989,6 @@ class FloatingChatWindow(QMainWindow):
     def _send_text(self, raw, attached=None, from_mobile=False, from_web=False, room_id=None):
         room_id = room_id or self.room_id
         if getattr(self,'_closing',False) is True or self.engine.room_archived(room_id) is True:return
-        if not from_web and re.match(r'^\s*@rw-',raw):
-            if attached:
-                self._append_if_viewing(room_id,self.engine.add_message(room_id,'system','system','원격 작업자는 첨부를 받을 수 없습니다. 텍스트 요청만 다시 보내세요.'))
-                return
-            try:
-                remote = RemoteWorkers(self.engine).owner_mention(room_id, raw)
-                if remote:return
-            except RoomToolError as exc:
-                self._append_if_viewing(room_id,self.engine.add_message(room_id,'system','system','원격 작업자 요청 실패: '+exc.message))
-                return
         self._relay_stopped_rooms.discard(room_id)
         if from_web:
             targets, cleaned = ['aily'], raw

@@ -97,8 +97,6 @@ class RoomTools:
             if flag and (c.execute("SELECT 1 FROM messages WHERE room_id=? AND status IN ('running','streaming')",(room_id,)).fetchone() or c.execute("SELECT 1 FROM mobile_commands WHERE room_id=? AND status='pending'",(room_id,)).fetchone()):
                 raise RoomToolError(409,'room_busy')
             c.execute("INSERT INTO room_settings(room_id,key,value) VALUES(?,'archived',?) ON CONFLICT(room_id,key) DO UPDATE SET value=excluded.value",(room_id,'1' if flag else '0'))
-            if flag and c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_jobs'").fetchone():
-                c.execute("UPDATE remote_jobs SET state='cancelled',prompt='',finished=? WHERE room_id=? AND state IN ('queued','claimed')",(time.time(),room_id))
         return {'id':room_id,'archived':flag}
 
     def create_room(self, body):
