@@ -1991,7 +1991,10 @@ class FloatingChatWindow(QMainWindow):
     def _send_text(self, raw, attached=None, from_mobile=False, from_web=False, room_id=None):
         room_id = room_id or self.room_id
         if getattr(self,'_closing',False) is True or self.engine.room_archived(room_id) is True:return
-        if not from_web and not attached and re.match(r'^\s*@rw-',raw):
+        if not from_web and re.match(r'^\s*@rw-',raw):
+            if attached:
+                self._append_if_viewing(room_id,self.engine.add_message(room_id,'system','system','원격 작업자는 첨부를 받을 수 없습니다. 텍스트 요청만 다시 보내세요.'))
+                return
             try:
                 remote = RemoteWorkers(self.engine).owner_mention(room_id, raw)
                 if remote:return

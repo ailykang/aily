@@ -134,17 +134,41 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(self.send(self.r1,w)[0],202)
         self.assertNotEqual(self.pull(token)['id'],job['id'])
 
+    def test_clear_and_archive_cancel_outstanding_jobs_and_redact_token(self):
+        w=self.create(self.r1); token=self.pair(w)
+        self.assertEqual(self.send(self.r1,w,'review '+token)[0],202)
+        job=self.pull(token)
+        self.assertNotIn(token,job['prompt'])
+        self.assertIn('[REDACTED]',job['prompt'])
+        self.eng.clear_room_messages(self.r1)
+        self.assertEqual(self.req('/api/remote-worker/complete',{'id':job['id'],'result':'late','ok':True},owner=False,bearer=token)[0],409)
+        self.assertEqual(self.eng.list_messages(self.r1),[])
+        self.assertEqual(self.send(self.r1,w)[0],202)
+        self.assertEqual(self.req('/api/room-archive',{'room_id':self.r1,'archived':True,'confirm_room_id':self.r1})[0],200)
+        self.assertEqual(self.req('/api/remote-worker/pull',{},owner=False,bearer=token)[0],404)
+        self.assertEqual(self.req('/api/room-archive',{'room_id':self.r1,'archived':False,'confirm_room_id':self.r1})[0],200)
+        self.assertIsNone(self.pull(token))
+
     def test_client_read_only_ephemeral_no_ambient_api_key(self):
         import subprocess,os
-        with patch.dict(os.environ,{'OPENAI_API_KEY':'synthetic-key'}), patch.object(client.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n','ignored private stderr')) as run:
-            result=client.execute({'id':'x','mode':'read-only','prompt':'review'},Path('project'),Path('codex.exe'),Path('separate-home'))
+        with patch.dict(os.environ,{'OPENAI_API_KEY':'synthetic-key','CODEX_API_KEY':'synthetic-2','AWS_SECRET_ACCESS_KEY':'synthetic-3','HTTPS_PROXY':'synthetic-4'}), patch.object(client.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n','ignored private stderr')) as run:
+            home=Path(self.tmp.name)/'separate-home';home.mkdir()
+            result=client.execute({'id':'x','mode':'read-only','prompt':'review'},Path('codex.exe'),home)
             self.assertEqual(result,{'ok':True,'result':'ok'})
             args,kw=run.call_args
             self.assertIn('--ephemeral',args[0])
+            self.assertIn('--ignore-user-config',args[0])
+            self.assertIn('--ignore-rules',args[0])
             self.assertIn('read-only',args[0])
+            self.assertIn('mcp_servers={}',args[0])
+            self.assertIn('shell_tool',args[0])
+            self.assertIn('unified_exec',args[0])
             self.assertNotIn('resume',args[0])
-            self.assertNotIn('OPENAI_API_KEY',kw['env'])
-            self.assertEqual(kw['env']['CODEX_HOME'],'separate-home')
+            for key in ('OPENAI_API_KEY','CODEX_API_KEY','AWS_SECRET_ACCESS_KEY','HTTPS_PROXY'):
+                self.assertNotIn(key,kw['env'])
+            self.assertEqual(kw['env']['CODEX_HOME'],str(home))
+            self.assertTrue(kw['cwd'].startswith(str(home)))
+            with self.assertRaises(RuntimeError):client.verify_cli(Path('codex.exe'),home)
         for bad in ('http://example.com','https://example.com/path','https://example.com/?token=x','https://user@example.com'):
             with self.assertRaises(ValueError):client.validate_base(bad)
 

@@ -198,7 +198,7 @@ def redact(text):
     out = str(text)
     for pat, repl in _SECRET_PATTERNS:
         out = pat.sub(repl, out)
-    return out
+    return re.sub(r'fc_(?:rwp|rwa|ext)_[A-Za-z0-9_-]{20,}', '[REDACTED]', out)
 
 
 AUTH_MODE_PROVIDERS = ('codex', 'claude')
@@ -1666,6 +1666,9 @@ class FloatChatEngine:
 
     def clear_room_messages(self, room_id):
         with self._db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_jobs'").fetchone():
+                c.execute("UPDATE remote_jobs SET state='cancelled',prompt='',finished=? WHERE room_id=? AND state IN ('queued','claimed')",(time.time(),room_id))
             c.execute('DELETE FROM messages WHERE room_id=?', (room_id,))
 
     # --- Mobile / external command queue ---
