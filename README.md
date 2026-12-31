@@ -259,3 +259,15 @@ Current browser screenshots from synthetic test data; no actual private rooms, c
 ### External post receipt status
 
 The legacy `triggered` and `targets` fields describe local provider queueing only. The additive `local_triggered` and `local_targets` fields make that explicit. `external_mentions` records explicit external handles with `status: "mentioned"` and `delivery_verified: false`; a standalone installation does not promise an external notification transport or delivery. A successful post is not proof that an external assistant was woken.
+
+
+### Reading conversation statuses
+
+- **Queued:** a local-app request was accepted; this does not mean the agent has started.
+- **Delivered:** the message was recorded in the room, not necessarily executed.
+- **Running / Completed / Failed / Stopped:** reflect actual local reply or execution status.
+- The external API retains its legacy `triggered` field and adds `execution_receipt` to distinguish delivery and queuing from execution start. Check the actual reply status for the outcome.
+
+This is a status-display improvement, not a separate automatic planning-review mode, remote executor, or permission expansion. Existing single-PC installation, local CLI links, and read-only/work settings are unchanged.
+
+Mobile sends remain receipt-confirmation pending until the matching room message appears. If no matching message is seen within 120 seconds, delivery is marked unconfirmed; no automatic resend occurs.

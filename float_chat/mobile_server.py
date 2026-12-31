@@ -3,6 +3,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
+import delivery_status as delivery
 import secrets
 import sqlite3
 import threading
@@ -262,6 +263,7 @@ MOBILE_HTML = r"""<!DOCTYPE html>
 <main id="feed" aria-label="대화 메시지"></main>
 <div class="bar">
   <div class="status-line"><div id="status" role="status" aria-live="polite" data-state="waiting">연결 중...</div></div>
+  <div id="sendReceipt" role="status" aria-live="polite" hidden style="font-size:12px;padding:4px 8px"></div>
   <div class="chips" id="mentions" hidden>
   </div>
   <div class="inrow">
@@ -373,6 +375,7 @@ function changeRoom() {
   ROOM = document.getElementById('roomSel').value || 'main';
   localStorage.setItem('fc_room', ROOM);
   lastSig = ''; feed.replaceChildren(); stickBottom=true;
+  const receipt=document.getElementById('sendReceipt');receipt.hidden=true;receipt.textContent='';updateSendReceipt(ROOM,[]);
   renderRoomNav();
   poll();
 }
@@ -394,6 +397,37 @@ function fmtTime(ts) {
 function esc(s) {
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
+const pendingSendQueue=new Map();
+const uncertainSendRooms=new Map();
+const SEND_RECEIPT_TTL_MS=120000;
+function updateSendReceipt(room,msgs,now=performance.now()){
+ const notice=document.getElementById('sendReceipt');
+ if(!notice||room!==ROOM)return;
+ let delivered=0;
+ // Confirm only an actual matching message from this room, before expiring receipts.
+ for(const m of (msgs||[])){
+  const id=m.meta?.queue_command_id, pending=pendingSendQueue.get(id);
+  if(pending?.room===room){pendingSendQueue.delete(id);delivered++;}
+ }
+ // A consumed queue entry does not prove delivery. Expiry is uncertain, never a retry.
+ for(const [id,receipt] of pendingSendQueue){
+  if(now-receipt.receivedAt>=SEND_RECEIPT_TTL_MS){
+   pendingSendQueue.delete(id);
+   uncertainSendRooms.set(receipt.room,(uncertainSendRooms.get(receipt.room)||0)+1);
+  }
+ }
+ const pending=[...pendingSendQueue.values()].filter(v=>v.room===room).length;
+ const uncertain=uncertainSendRooms.get(room)||0;
+ const lines=[];
+ if(delivered)lines.push('메시지 전달됨 · 실행 상태는 답변 말풍선에서 확인하세요.');
+ if(pending)lines.push('접수됨 '+pending+'건 · 전달 확인 대기 (실행 시작 미확인)');
+ if(uncertain)lines.push('전달 상태 미확인 '+uncertain+'건 · 대화방 확인 후 재시도');
+ if(lines.length){notice.textContent=lines.join(' / ');notice.hidden=false;}
+ else if(!notice.textContent||notice.dataset.room!==room)notice.hidden=true;
+ notice.dataset.room=room;
+}
+// Local-only timer also expires unconfirmed receipts if network polling is unavailable.
+setInterval(()=>{if(pendingSendQueue.size)updateSendReceipt(ROOM,[]);},1000);
 let acknowledged=new Map();
 async function acknowledgeRoom(room,msgs){
   if(!msgs.length||document.hidden||room!==ROOM)return;
@@ -411,6 +445,7 @@ async function poll() {
     const data = await r.json();
     if(requestedRoom!==ROOM || data.room_id!==ROOM) return;
     const msgs = data.messages || [];
+    updateSendReceipt(requestedRoom,msgs);
     const sig = msgs.map(m => m.id + ':' + m.status + ':' + (m.content || '').length + ':' + (m.session_ref?.session_id || '')).join('|');
     document.getElementById('status').dataset.state = 'ok';
     document.getElementById('status').textContent = '실시간 동기화 중 · 메시지 ' + msgs.length + '건';
@@ -424,10 +459,11 @@ async function poll() {
       const cls = m.sender === 'user' ? 'msg user' : (m.sender === 'system' ? 'msg system' : 'msg');
       const c = COLORS[m.sender] || '#94a3b8';
       const lbl = m.role==='guest' ? (m.meta?.display_name||'초대 손님')+' · 게스트' : (LABELS[m.sender] || m.sender);
-      const st = (m.status === 'running' || m.status === 'streaming') ? ' · 진행 중...' : '';
+      const st = m.display_label ? ' · '+esc(m.display_label) : '';
+      const nextStep = ['failed','queued','unknown'].includes(m.display_state) && m.display_next_step ? `<small style="display:block;font-size:12px;line-height:1.45;margin-top:5px;color:#526477">${esc(m.display_next_step)}</small>` : '';
       const initial = Array.from(lbl || "?")[0];
       const session = m.session_ref && /^[a-f0-9]{16}$/.test(m.id) ? `<button type="button" class="tool-item" data-session-id="${m.id}">세션에서 보기</button>` : '';
-      return `<article class="${cls}" style="--sender:${c}"><span class="avatar" aria-hidden="true">${esc(initial)}</span><div class="meta"><span class="sender">${esc(lbl)}</span><span class="time">${fmtTime(m.created)}${st}</span></div><div class="bubble">${esc(m.content)}${(m.meta?.external_mentions||[]).map(x=>`<small style="display:block">${esc("@"+x.target+" · 멘션 기록 (알림 발송 미확인)")}</small>`).join("")}${session}</div></article>`;
+      return `<article class="${cls}" style="--sender:${c}"><span class="avatar" aria-hidden="true">${esc(initial)}</span><div class="meta"><span class="sender">${esc(lbl)}</span><span class="time" title="${esc(m.display_next_step||'')}">${fmtTime(m.created)}${st}</span></div><div class="bubble">${esc(m.content)}${(m.meta?.external_mentions||[]).map(x=>`<small style="display:block">${esc("@"+x.target+" · 멘션 기록 (알림 발송 미확인)")}</small>`).join("")}${nextStep}${session}</div></article>`;
     }).join('');
     for(const button of feed.querySelectorAll('[data-session-id]'))button.addEventListener('click',()=>showMessageSession(requestedRoom,button.dataset.sessionId));
     for(const button of feed.querySelectorAll('[data-attachment-id]'))button.addEventListener('click',()=>openAttachment(requestedRoom,button.dataset.attachmentId));
@@ -471,6 +507,8 @@ async function sendMsg() {
   try {
     const r=await fetch('/api/send',{method:'POST',headers:hdrs(),body:JSON.stringify({text,room_id:room})});
     if(!r.ok)throw new Error('HTTP '+r.status);
+    const data=await r.json();if(!data.ok||!data.id)throw new Error('queue receipt missing');
+    pendingSendQueue.set(data.id,{room,receivedAt:performance.now()});if(ROOM===room)updateSendReceipt(room,[]);
     if(ROOM===room&&composer.value===draft)composer.value='';
     stickBottom=true;
     setTimeout(poll,250);
@@ -932,6 +970,7 @@ class MobileWebServer:
                     if not room_id:
                         return self._reply_json(404, {'error': 'room_not_found'})
                     msgs = srv.engine.list_messages(room_id, limit=80)
+                    for msg in msgs:msg.update(delivery.message_fields(msg))
                     if self._owner_tools():
                         for msg in msgs:
                             ref = message_session_ref(msg)
@@ -970,7 +1009,7 @@ class MobileWebServer:
                         return self._reply_json(400, {'error': 'empty text'})
                     cid = srv.engine.enqueue_command(room_id, 'send', txt)
                     if cid is None:return self._reply_json(409,{'error':'room_archived'})
-                    return self._reply_json(200, {'ok': True, 'id': cid, 'room_id': room_id})
+                    return self._reply_json(200, {'ok': True, 'id': cid, 'room_id': room_id, 'execution_receipt':delivery.mobile_queue_receipt()})
                 if path == '/api/stop':
                     cid = srv.engine.enqueue_command(room_id, 'stop_all', '')
                     return self._reply_json(200, {'ok': True, 'id': cid, 'room_id': room_id})

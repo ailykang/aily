@@ -21,6 +21,7 @@ import argparse
 from contextlib import contextmanager
 import hmac
 import json
+import delivery_status as delivery
 import re
 import secrets
 import sqlite3
@@ -272,12 +273,18 @@ def make_handler(
                     return self._json(400, {"error": "invalid query parameters"})
                 with _connect(db_path) as conn:
                     rows = conn.execute(
-                        "SELECT id, room_id, sender, role, content, status, created "
+                        "SELECT id, room_id, sender, role, content, status, created, meta_json "
                         "FROM messages WHERE room_id = ? AND created > ? "
                         "ORDER BY created DESC LIMIT ?",
                         (room_id, after, limit),
                     ).fetchall()
-                items = [dict(r) for r in reversed(rows)]
+                items=[]
+                for row in reversed(rows):
+                    item=dict(row)
+                    try: meta=json.loads(item.pop("meta_json") or "{}")
+                    except (TypeError,ValueError):meta={}
+                    item.update(delivery.message_fields(item,meta))
+                    items.append(item)
                 return self._json(200, {"room_id": room_id, "messages": items})
 
             return self._json(404, {"error": "not_found"})
@@ -337,6 +344,7 @@ def make_handler(
 
             eng = _ensure_engine()
             targets = [t for t in eng.parse_external_mentions(content, explicit_mentions=explicit_mentions) if t in eng.FloatChatEngine(db_path=db_path).selected_room_agents(room_id)]
+            requested_targets=list(targets)
             triggered = bool(targets)
             external_status = external_mention_status(content, agent["agent_id"])
 
@@ -376,6 +384,7 @@ def make_handler(
                     "room_id": room_id,
                     "sender": sender,
                     "triggered": triggered,
+                    "execution_receipt": delivery.dispatch_receipt(requested_targets,targets),
                     "local_triggered": triggered,
                     "local_targets": targets,
                     "external_mentions": external_status,

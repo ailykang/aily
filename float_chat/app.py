@@ -60,6 +60,7 @@ if WORKSPACE not in sys.path:
 from aily_config import CONFIG
 import computer_use as cu
 import engine as eng
+import delivery_status as delivery
 import mobile_server as msrv
 from room_tools import RoomTools, RoomToolError
 
@@ -523,7 +524,7 @@ class MessageBubble(QFrame):
     remember_requested = Signal(str)  # text
     session_requested = Signal(str, str, bool)  # msg_id, sender, running
 
-    def __init__(self, msg_id, sender, text, ts=None, status='done', subtitle='', parent=None):
+    def __init__(self, msg_id, sender, text, ts=None, status='done', subtitle='', parent=None, role=None, meta=None):
         super().__init__(parent)
         self.msg_id = msg_id
         self.sender = sender
@@ -552,7 +553,9 @@ class MessageBubble(QFrame):
         top.addStretch(1)
 
         t_str = time.strftime('%H:%M', time.localtime(ts or time.time()))
-        self.meta_lbl = QLabel(t_str if not self._running else f'{t_str} · ⏱ 0s')
+        state=delivery.message_display(status,role,sender,meta)
+        self.meta_lbl = QLabel(f'{t_str} · {state["label"]}' if not self._running else f'{t_str} · 실행 중 · 0s')
+        self.meta_lbl.setToolTip(state['next_step'])
         self.meta_lbl.setWordWrap(True)
         self.meta_lbl.setStyleSheet('color: #94a3b8; font-size: 11px; border: none;')
         top.addWidget(self.meta_lbl)
@@ -582,6 +585,8 @@ class MessageBubble(QFrame):
         self.status_lbl.setWordWrap(True)
         self.status_lbl.setStyleSheet('color: #94a3b8; font-size: 11px; font-style: italic; border: none;')
         lay.addWidget(self.status_lbl)
+        if state['state'] in ('failed','queued','unknown'):
+            self.set_status_note(state['next_step'])
 
         self.body_lbl = BubbleText(text)
         lay.addWidget(self.body_lbl)
@@ -594,7 +599,7 @@ class MessageBubble(QFrame):
 
     def _tick(self):
         sec = int(time.monotonic() - self._start_t)
-        self.meta_lbl.setText(f'⏱ {sec}s 진행 중...')
+        self.meta_lbl.setText(f'실행 중 · {sec}s')
         if sec > 0 and sec % 30 == 0 and not self.status_lbl.isVisible():
             self.set_status_note(f'⏳ 중간 보고 ({sec}초 경과) — 응답 생성/작업 계속 진행 중...')
 
@@ -603,11 +608,12 @@ class MessageBubble(QFrame):
             self.status_lbl.setText(f'▸ {note}')
             self.status_lbl.setVisible(True)
 
-    def set_text(self, text, meta_suffix=None, finished=False):
+    def set_text(self, text, meta_suffix=None, finished=False, terminal_status=None):
         self.body_lbl.setText(text)
         if meta_suffix is not None:
             self.meta_lbl.setText(meta_suffix)
         if finished:
+            if terminal_status:self.meta_lbl.setToolTip(delivery.message_display(terminal_status,'assistant',self.sender)['next_step'])
             self._running = False
             if self._timer:
                 self._timer.stop()
@@ -1689,7 +1695,7 @@ class FloatingChatWindow(QMainWindow):
         row.setContentsMargins(0, 0, 0, 0)
         bubble = MessageBubble(
             msg['id'], msg['sender'], msg['content'],
-            ts=msg.get('created'), status=msg.get('status', 'done'), subtitle=subtitle,
+            ts=msg.get('created'), status=msg.get('status', 'done'), subtitle=subtitle, role=msg.get('role'), meta=meta,
         )
         suffix = usage_token_suffix((msg.get('meta') or {}).get('usage') or {})
         if suffix:
@@ -1736,7 +1742,7 @@ class FloatingChatWindow(QMainWindow):
                 kind = cmd.get('kind')
                 payload = cmd.get('payload') or ''
                 if kind == 'send' and payload.strip():
-                    self._send_text(payload.strip(), from_mobile=True, room_id=room['id'])
+                    self._send_text(payload.strip(), from_mobile=True, room_id=room['id'], command_id=cmd.get('id'))
                 elif kind == 'ext_trigger' and payload.strip():
                     self._handle_ext_trigger(payload, room_id=room['id'])
                 elif kind == 'web_handoff' and payload.strip():
@@ -1762,8 +1768,8 @@ class FloatingChatWindow(QMainWindow):
                         if b and b._running:
                             b.set_text(
                                 b.body_lbl.text() + '\n\n[응답 없이 종료된 실행 상태 자동 정리]',
-                                meta_suffix='정리됨',
-                                finished=True,
+                                meta_suffix='중지됨 · 정리',
+                                finished=True, terminal_status='stopped',
                             )
             except Exception:
                 pass
@@ -1911,14 +1917,14 @@ class FloatingChatWindow(QMainWindow):
             stopped_text = (b.body_lbl.text() if b else '') + '\n\n[사용자 전체 중지]'
             self.engine.update_message(mid, content=stopped_text.strip(), status='cancelled')
             if b:
-                b.set_text(stopped_text.strip(), meta_suffix='중지됨', finished=True)
+                b.set_text(stopped_text.strip(), meta_suffix='중지됨', finished=True, terminal_status='cancelled')
         for mid, _ in self.engine.cleanup_stale_running(
             room_id, max_age_seconds=0, active_ids=(),
             note='[사용자 전체 중지로 정리됨]',
         ):
             b = self._bubbles.get(mid)
             if b and b._running:
-                b.set_text(b.body_lbl.text() + '\n\n[사용자 전체 중지로 정리됨]', meta_suffix='중지됨', finished=True)
+                b.set_text(b.body_lbl.text() + '\n\n[사용자 전체 중지로 정리됨]', meta_suffix='중지됨', finished=True, terminal_status='cancelled')
 
     def _cancel_msg(self, msg_id):
         if isinstance(self._workers.get(msg_id), ComputerUseWorker):
@@ -1931,7 +1937,7 @@ class FloatingChatWindow(QMainWindow):
         stopped_text = (b.body_lbl.text() if b else '') + '\n\n[사용자 중지]'
         self.engine.update_message(msg_id, content=stopped_text.strip(), status='cancelled')
         if b:
-            b.set_text(stopped_text.strip(), meta_suffix='중지됨', finished=True)
+            b.set_text(stopped_text.strip(), meta_suffix='중지됨', finished=True, terminal_status='cancelled')
 
     def _capture_screen_hidden(self):
         """Temporarily make floating window transparent, capture primary screen to PNG, then restore."""
@@ -1986,7 +1992,7 @@ class FloatingChatWindow(QMainWindow):
         self.input_box.clear()
         self._send_text(raw, attached=attached, from_mobile=False)
 
-    def _send_text(self, raw, attached=None, from_mobile=False, from_web=False, room_id=None):
+    def _send_text(self, raw, attached=None, from_mobile=False, from_web=False, room_id=None, command_id=None):
         room_id = room_id or self.room_id
         if getattr(self,'_closing',False) is True or self.engine.room_archived(room_id) is True:return
         self._relay_stopped_rooms.discard(room_id)
@@ -1996,7 +2002,8 @@ class FloatingChatWindow(QMainWindow):
             targets, cleaned = self.engine.resolve_room_mentions(room_id,raw,default_target='codex' if attached else 'aily')
         prefix = '[웹] ' if from_web else ('📱 ' if from_mobile else '')
         display_raw = f'{prefix}{raw}\n[📎 {Path(attached).name}]' if attached else f'{prefix}{raw}'
-        user_msg = self.engine.add_message(room_id, 'user', 'user', display_raw)
+        queued_meta={'queue_command_id':command_id} if from_mobile and isinstance(command_id,str) and re.fullmatch(r'[a-f0-9]{16}',command_id) else None
+        user_msg = self.engine.add_message(room_id, 'user', 'user', display_raw, meta=queued_meta)
         self._append_if_viewing(room_id, user_msg)
         if self._viewing(room_id):
             self._scroll_bottom(force=True)
@@ -2259,7 +2266,10 @@ class FloatingChatWindow(QMainWindow):
             sid_tag = f' · 세션 {sid[:8]}' if sid else ''
             be = res.get('backend')
             be_tag = ' · v0.9.1' if be == 'v0.9.1' else (' · 직결폴백' if be == 'mac_fallback' else '')
-            bubble.set_text(out, f'{t_str}{usage_token_suffix(usage)} · {elapsed}s{sid_tag}{be_tag}', finished=True)
+            state=delivery.message_display(status,'assistant',sender)
+            bubble.set_text(out, f'{t_str} · {state["label"]}{usage_token_suffix(usage)} · {elapsed}s{sid_tag}{be_tag}', finished=True, terminal_status=status)
+            bubble.meta_lbl.setToolTip(state['next_step'])
+            if state['state']=='failed':bubble.set_status_note(state['next_step'])
             self._scroll_bottom()
         if sender in eng.PROVIDERS and self.tray.isVisible():
             who = eng.PROVIDER_LABELS.get(sender, sender)
